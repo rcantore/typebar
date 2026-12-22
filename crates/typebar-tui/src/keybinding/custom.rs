@@ -351,6 +351,7 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "open-palette" => Action::OpenPalette,
         "open-theme-picker" => Action::OpenThemePicker,
         "open-menu" => Action::OpenMenu,
+        "follow-link" => Action::FollowLink,
         other => return Err(format!("accion desconocida: {other:?}")),
     };
     Ok(action)
@@ -428,6 +429,7 @@ mod tests {
             Action::ToggleLightTheme
         );
         assert_eq!(parse_action("new-buffer").unwrap(), Action::NewBuffer);
+        assert_eq!(parse_action("follow-link").unwrap(), Action::FollowLink);
         assert_eq!(parse_mode("visual").unwrap(), Mode::Visual);
     }
 

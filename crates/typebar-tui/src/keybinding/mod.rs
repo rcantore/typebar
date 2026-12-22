@@ -158,6 +158,12 @@ pub enum Action {
     /// (`run`): al aceptar, despacha el `Action` elegido por el mismo camino que
     /// el keymap. Con `[ui] menubar = "off"` no hace nada.
     OpenMenu,
+    /// Seguir el link bajo el cursor (`Ctrl-L`, uniforme en los tres presets):
+    /// un archivo de texto se abre como buffer, una URL `http`/`https`/`mailto`
+    /// o un archivo no editable van al abridor del sistema, y un `[[wikilink]]`
+    /// se resuelve contra los archivos del proyecto (o crea la nota). Nivel
+    /// workspace; lo maneja `run`.
+    FollowLink,
 }
 
 /// Resultado de resolver una secuencia de teclas contra un keymap.
@@ -242,7 +248,8 @@ fn has_ctrl(key: KeyEvent) -> bool {
 
 /// Comandos de workspace uniformes en los tres presets, todos bajo CONTROL:
 /// `^G` abre el switcher de archivos ("Go to file"), `^A` la paleta de comandos
-/// ("Actions"), `^N` crea un buffer nuevo, `^W` cierra el activo, y
+/// ("Actions"), `^N` crea un buffer nuevo, `^W` cierra el activo, `^L` sigue el
+/// link bajo el cursor ("Link"), y
 /// `Ctrl-PageDown`/`Ctrl-PageUp` ciclan al buffer siguiente/anterior (estilo tabs
 /// de browser). Devuelve el `Action` correspondiente, o `None` si `key` no trae
 /// CONTROL o no es uno de estos atajos. Cada preset lo consulta PRIMERO en su rama
@@ -256,6 +263,7 @@ fn workspace_ctrl_command(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('g') => Some(Action::OpenSwitcher),
         KeyCode::Char('a') => Some(Action::OpenPalette),
         KeyCode::Char('n') => Some(Action::NewBuffer),
+        KeyCode::Char('l') => Some(Action::FollowLink),
         KeyCode::Char('w') => Some(Action::CloseBuffer),
         KeyCode::PageDown => Some(Action::NextBuffer),
         KeyCode::PageUp => Some(Action::PrevBuffer),
@@ -577,6 +585,28 @@ mod tests {
             let map = shortcut_map(km.as_ref());
             let label = map.iter().find(|(a, _)| *a == Action::OpenMenu);
             assert_eq!(label.map(|(_, l)| l.as_str()), Some("F10"), "preset {name}");
+        }
+    }
+
+    #[test]
+    fn ctrl_l_sigue_el_link_en_los_tres_presets() {
+        // Uniforme via `workspace_ctrl_command`. En Vim Visual no aplica ningun
+        // comando de workspace (ahi Ctrl solo guarda o da formato), igual que
+        // `^N`/`^W`.
+        let ctrl_l = test_support::ctrl(KeyCode::Char('l'));
+        for name in PRESETS {
+            let km = keymap_from_name(name);
+            for mode in [Mode::Normal, Mode::Insert] {
+                assert_eq!(
+                    km.resolve(mode, &[ctrl_l]),
+                    Resolve::Action(Action::FollowLink),
+                    "preset {name}, modo {mode:?}"
+                );
+            }
+            // Y la paleta/menu lo muestran con su atajo.
+            let map = shortcut_map(km.as_ref());
+            let label = map.iter().find(|(a, _)| *a == Action::FollowLink);
+            assert_eq!(label.map(|(_, l)| l.as_str()), Some("^L"), "preset {name}");
         }
     }
 

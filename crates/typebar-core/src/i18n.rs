@@ -90,6 +90,9 @@ pub enum Key {
     HintPageUp,
     /// Avanzar una pagina hacia abajo (para la paleta de comandos).
     HintPageDown,
+    /// Seguir el link bajo el cursor ("Seguir link" / "Follow link"): paleta y
+    /// menu.
+    HintFollowLink,
     /// Prefijo de chord de formato ("Formato…" / "Format…").
     HintFormatPrefix,
     /// Prefijo del submenu "view" ("Vista…" / "View…").
@@ -165,6 +168,13 @@ pub enum Key {
     /// Prompt de confirmacion al SALIR del editor con cambios sin guardar (en
     /// cualquier buffer, no solo el activo). Mismas teclas que el de cerrar.
     ConfirmQuitUnsaved,
+
+    // --- Seguir links (flash) ----------------------------------------------
+    /// Se pidio seguir un link pero el cursor no esta sobre ninguno.
+    NoLinkUnderCursor,
+    /// El link apunta a una seccion del propio documento (`#seccion`): todavia
+    /// no se salta a secciones.
+    LinkSectionUnsupported,
 
     // --- Mensajes de error (defaults) -------------------------------------
     UsingDefaults,
@@ -242,6 +252,8 @@ pub fn t_for(locale: Locale, key: Key) -> &'static str {
         (Locale::En, Key::HintPageUp) => "Page up",
         (Locale::Es, Key::HintPageDown) => "Pagina abajo",
         (Locale::En, Key::HintPageDown) => "Page down",
+        (Locale::Es, Key::HintFollowLink) => "Seguir link",
+        (Locale::En, Key::HintFollowLink) => "Follow link",
         (Locale::Es, Key::HintFormatPrefix) => "Formato…",
         (Locale::En, Key::HintFormatPrefix) => "Format…",
         (Locale::Es, Key::HintViewPrefix) => "Vista…",
@@ -323,6 +335,16 @@ pub fn t_for(locale: Locale, key: Key) -> &'static str {
         }
         (Locale::En, Key::ConfirmQuitUnsaved) => {
             "unsaved changes — [s] save & quit · [d] quit without saving · [c] cancel"
+        }
+
+        // --- Seguir links -------------------------------------------------
+        (Locale::Es, Key::NoLinkUnderCursor) => "no hay link bajo el cursor",
+        (Locale::En, Key::NoLinkUnderCursor) => "no link under cursor",
+        (Locale::Es, Key::LinkSectionUnsupported) => {
+            "todavia no se salta a secciones del documento"
+        }
+        (Locale::En, Key::LinkSectionUnsupported) => {
+            "jumping to document sections is not supported yet"
         }
 
         // --- Errores ------------------------------------------------------
@@ -418,6 +440,44 @@ pub fn keymap_set_to(name: &str) -> String {
     match locale() {
         Locale::Es => format!("Keybindings: {name}"),
         Locale::En => format!("Keybindings: {name}"),
+    }
+}
+
+// --- Seguir links -------------------------------------------------------------
+
+/// "opened: {target}": el link se le paso al abridor del sistema (una URL o un
+/// archivo no editable, ej una imagen).
+pub fn link_opened(target: &str) -> String {
+    match locale() {
+        Locale::Es => format!("abierto: {target}"),
+        Locale::En => format!("opened: {target}"),
+    }
+}
+
+/// "this kind of link is not opened: {target}": la URL tiene un esquema que el
+/// editor no abre (solo http, https y mailto).
+pub fn link_refused(target: &str) -> String {
+    match locale() {
+        Locale::Es => format!("no se abre este tipo de link: {target}"),
+        Locale::En => format!("this kind of link is not opened: {target}"),
+    }
+}
+
+/// "not found: {path}": el link apunta a un archivo no editable (imagen, pdf)
+/// que no existe.
+pub fn link_missing(path: &Path) -> String {
+    match locale() {
+        Locale::Es => format!("no existe: {}", path.display()),
+        Locale::En => format!("not found: {}", path.display()),
+    }
+}
+
+/// "could not open link: {err}": fallo abrir el destino (el abridor del sistema
+/// o la lectura del archivo).
+pub fn link_open_failed(err: impl std::fmt::Display) -> String {
+    match locale() {
+        Locale::Es => format!("no se pudo abrir el link: {err}"),
+        Locale::En => format!("could not open link: {err}"),
     }
 }
 

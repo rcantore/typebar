@@ -14,6 +14,7 @@
 
 mod commands;
 mod config;
+mod follow;
 mod keybinding;
 mod menu;
 mod overlay;
@@ -257,6 +258,37 @@ fn open_in_browser(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
+        .spawn()?;
+    Ok(())
+}
+
+/// Le pasa `target` (una URL o la ruta de un archivo) al abridor default del
+/// sistema, sin esperar a que termine. Es la version general de
+/// `open_in_browser`, para los links del documento: el destino lo escribio
+/// quien escribio el documento, asi que NUNCA pasa por un shell. Quien decide
+/// que destinos llegan aca (solo `http`/`https`/`mailto` y archivos existentes)
+/// es `follow::plan`.
+#[cfg(target_os = "macos")]
+fn open_external(target: &str) -> std::io::Result<()> {
+    std::process::Command::new("open").arg(target).spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_external(target: &str) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open").arg(target).spawn()?;
+    Ok(())
+}
+
+/// En Windows NO se usa `cmd /C start` (como `open_in_browser`, que solo abre
+/// un path propio del directorio temporal): `cmd` interpretaria un `&` de la
+/// URL como separador de comandos. El handler de protocolos recibe el destino
+/// como un argumento literal.
+#[cfg(target_os = "windows")]
+fn open_external(target: &str) -> std::io::Result<()> {
+    std::process::Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(target)
         .spawn()?;
     Ok(())
 }
@@ -1043,6 +1075,48 @@ fn dispatch_action(
                 Err(e) => i18n::export_failed(e),
             });
         }
+        // Seguir el link bajo el cursor. La decision (que se abre, o por que no)
+        // la toma `follow::plan`; aca solo se ejecuta. Nada de esto tumba el
+        // editor: todo resultado, bueno o malo, va al flash.
+        Action::FollowLink => {
+            let doc = workspace.active();
+            let cwd = std::env::current_dir().ok();
+            let plan = follow::plan(
+                &doc.path,
+                &doc.text(),
+                doc.cursor_byte(),
+                cwd.as_deref(),
+                || files::discover("."),
+            );
+            match plan {
+                follow::FollowPlan::NoLink => {
+                    state.flash = Some(i18n::t(i18n::Key::NoLinkUnderCursor).to_string());
+                }
+                follow::FollowPlan::Section => {
+                    state.flash = Some(i18n::t(i18n::Key::LinkSectionUnsupported).to_string());
+                }
+                // Abrir o enfocar el buffer (un archivo inexistente queda como
+                // buffer nuevo sin guardar). El scroll del recien enfocado lo
+                // resetea quien despacha, al ver que cambio el buffer activo.
+                follow::FollowPlan::OpenBuffer(path) => {
+                    if let Err(e) = workspace.open_or_switch(&path, keys.keymap.initial_mode()) {
+                        state.flash = Some(i18n::link_open_failed(e));
+                    }
+                }
+                follow::FollowPlan::OpenExternal(target) => {
+                    state.flash = Some(match open_external(&target) {
+                        Ok(()) => i18n::link_opened(&target),
+                        Err(e) => i18n::link_open_failed(e),
+                    });
+                }
+                follow::FollowPlan::Refused(url) => {
+                    state.flash = Some(i18n::link_refused(&url));
+                }
+                follow::FollowPlan::Missing(path) => {
+                    state.flash = Some(i18n::link_missing(&path));
+                }
+            }
+        }
         // Nuevo archivo: crea un buffer vacio y lo enfoca. El draw reclampa el
         // scroll solo (el cursor del buffer nuevo arranca arriba).
         Action::NewBuffer => workspace.new_buffer(keys.keymap.initial_mode()),
@@ -1714,6 +1788,7 @@ fn apply_action(
         | Action::OpenSwitcher
         | Action::OpenPalette
         | Action::OpenMenu
+        | Action::FollowLink
         | Action::OpenThemePicker
         | Action::CycleKeymapPreset => {}
     }
@@ -2631,6 +2706,124 @@ mod tests {
         assert!(matches!(state.confirm, Some(Confirm::Quit)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Seguir links --------------------------------------------------------
+
+    /// Fixture de despacho con un doc en `path` y el cursor sobre `needle`.
+    fn follow_fixture(
+        path: &std::path::Path,
+        text: &str,
+        needle: &str,
+    ) -> (buffers::Workspace, KeymapState, AppState) {
+        let mut doc = doc_with(text);
+        doc.path = path.to_path_buf();
+        doc.move_cursor_to_byte(text.find(needle).expect("needle en el texto"));
+        dispatch_fixture(doc)
+    }
+
+    #[test]
+    fn seguir_link_abre_el_archivo_relativo_al_documento_como_buffer() {
+        // El destino se resuelve contra el directorio del .md, no contra el cwd
+        // (los tests corren con el directorio del crate como cwd).
+        let dir = std::env::temp_dir().join(format!("typebar-test-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/otra.md"), "contenido de la otra").unwrap();
+        let (mut ws, mut keys, mut state) =
+            follow_fixture(&dir.join("a.md"), "ver [la otra](sub/otra.md) aca", "otra]");
+
+        let salir = dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(!salir);
+        assert_eq!(ws.count(), 2, "abre un buffer nuevo");
+        assert_eq!(ws.active().path, dir.join("sub/otra.md"));
+        assert_eq!(ws.active().text(), "contenido de la otra");
+        assert!(state.flash.is_none(), "abrir un buffer no necesita aviso");
+
+        // Seguirlo de nuevo desde el primer buffer no duplica: enfoca el abierto.
+        ws.prev_buffer();
+        dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert_eq!(ws.count(), 2);
+        assert_eq!(ws.active().path, dir.join("sub/otra.md"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seguir_link_a_un_archivo_inexistente_abre_un_buffer_sin_guardar() {
+        let dir =
+            std::env::temp_dir().join(format!("typebar-test-link-new-{}", std::process::id()));
+        let (mut ws, mut keys, mut state) =
+            follow_fixture(&dir.join("a.md"), "ir a [[nota nueva]]", "nota");
+
+        dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert_eq!(ws.active().path, dir.join("nota nueva.md"));
+        assert!(ws.active().unsaved(), "todavia no existe en disco");
+        assert!(
+            !dir.join("nota nueva.md").exists(),
+            "se crea recien al guardar"
+        );
+    }
+
+    #[test]
+    fn seguir_link_con_esquema_no_permitido_no_abre_nada_y_avisa() {
+        for url in ["file:///etc/passwd", "javascript:alert(1)"] {
+            let text = format!("un [link]({url}) raro");
+            let (mut ws, mut keys, mut state) =
+                follow_fixture(std::path::Path::new("a.md"), &text, "link");
+
+            dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+            assert_eq!(ws.count(), 1, "no abre ningun buffer");
+            let flash = state.flash.expect("deberia avisar");
+            assert!(flash.contains(url), "el aviso muestra la URL: {flash}");
+            assert!(flash.contains("not opened"), "{flash}");
+        }
+    }
+
+    #[test]
+    fn seguir_link_sin_link_bajo_el_cursor_avisa() {
+        let (mut ws, mut keys, mut state) = follow_fixture(
+            std::path::Path::new("a.md"),
+            "texto plano y [un link](x.md)",
+            "plano",
+        );
+        dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert_eq!(ws.count(), 1);
+        assert_eq!(state.flash.as_deref(), Some("no link under cursor"));
+    }
+
+    #[test]
+    fn seguir_link_a_una_seccion_o_a_un_archivo_faltante_avisa_sin_abrir() {
+        let (mut ws, mut keys, mut state) =
+            follow_fixture(std::path::Path::new("a.md"), "[s](#seccion)", "s");
+        dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(state.flash.take().unwrap().contains("sections"));
+
+        let (mut ws, mut keys, mut state) = follow_fixture(
+            std::path::Path::new("a.md"),
+            "![img](typebar-no-existe/foto.png)",
+            "img",
+        );
+        dispatch_action(Action::FollowLink, &mut ws, &mut keys, &mut state).unwrap();
+        assert_eq!(ws.count(), 1);
+        let flash = state.flash.expect("deberia avisar");
+        assert!(
+            flash.contains("not found") && flash.contains("foto.png"),
+            "{flash}"
+        );
+    }
+
+    #[test]
+    fn seguir_link_resetea_el_scroll_del_buffer_recien_enfocado() {
+        let dir = std::env::temp_dir().join(format!("typebar-test-link-sc-{}", std::process::id()));
+        let (mut ws, mut keys, mut state) = follow_fixture(&dir.join("a.md"), "[x](otra.md)", "x");
+        state.scroll = 7;
+        assert!(!dispatch_and_settle(
+            Action::FollowLink,
+            &mut ws,
+            &mut keys,
+            &mut state
+        ));
+        assert_eq!(state.scroll, 0);
     }
 
     #[test]
