@@ -18,6 +18,25 @@ use typebar_core::links::{self, LinkTarget};
 /// no deberia poder lanzar cualquier cosa con un link.
 const OPENABLE_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
+/// Extensiones de archivos LOCALES que se le pasan al abridor del sistema:
+/// documentos e imagenes para mirar. Es una lista cerrada a proposito. El
+/// abridor no solo "muestra": en macOS `open` EJECUTA un `.command`, lanza un
+/// `.app` (que es un directorio) y corre lo que tenga asociado cualquier otra
+/// extension. Un `.md` ajeno (un repo clonado) no deberia poder disparar eso con
+/// un link, asi que todo lo que no este aca, y todo directorio, se rechaza.
+const VIEWABLE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "pdf"];
+
+/// `true` si `path` tiene una de las `VIEWABLE_EXTENSIONS`.
+fn is_viewable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            VIEWABLE_EXTENSIONS
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+
 /// Que hacer al seguir el link bajo el cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FollowPlan {
@@ -26,12 +45,14 @@ pub enum FollowPlan {
     /// Abrir (o enfocar, si ya esta abierto) este archivo como buffer. Si no
     /// existe, queda como buffer nuevo sin guardar (se crea al guardar).
     OpenBuffer(PathBuf),
-    /// Pasarle esto (una URL o la ruta de un archivo no editable, ej una imagen)
+    /// Pasarle esto (una URL permitida, o la ruta de una imagen o pdf existente)
     /// al abridor del sistema.
     OpenExternal(String),
-    /// Una URL con un esquema que no se abre. Lleva la URL para mostrarla.
+    /// Un destino que no se abre: una URL con un esquema no permitido, un
+    /// directorio, o un archivo local que no es ni texto ni imagen/pdf. Lleva
+    /// el destino para mostrarlo.
     Refused(String),
-    /// Un archivo no editable (imagen, pdf...) que no existe en disco.
+    /// Una imagen o pdf que no existe en disco.
     Missing(PathBuf),
     /// Un link a una seccion del propio documento (`#seccion`): todavia no se
     /// salta a secciones.
@@ -71,10 +92,15 @@ pub fn plan(
         Some(LinkTarget::Path(path)) => {
             let target = links::normalize(&doc_dir.join(path));
             if target.is_dir() {
-                // Un directorio no es un buffer: que lo muestre el sistema.
-                FollowPlan::OpenExternal(external_arg(&target))
+                // Un directorio no es un buffer, y tampoco va al abridor: un
+                // `.app` es un directorio y abrirlo lo lanza.
+                FollowPlan::Refused(target.to_string_lossy().into_owned())
             } else if links::is_text_path(&target) {
                 FollowPlan::OpenBuffer(target)
+            } else if !is_viewable(&target) {
+                // Ni texto ni imagen/pdf (script, binario, `.command`...): el
+                // abridor podria ejecutarlo.
+                FollowPlan::Refused(target.to_string_lossy().into_owned())
             } else if target.exists() {
                 FollowPlan::OpenExternal(external_arg(&target))
             } else {
@@ -239,12 +265,37 @@ mod tests {
         );
         let falta = plan_at(doc, "[x](img/no-esta.pdf)", "x");
         assert_eq!(falta, FollowPlan::Missing(dir.join("img/no-esta.pdf")));
-        // Un directorio tampoco es un buffer: lo muestra el sistema.
-        let carpeta = plan_at(doc, "[x](img)", "x");
-        assert_eq!(
-            carpeta,
-            FollowPlan::OpenExternal(dir.join("img").to_string_lossy().into_owned())
-        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lo_que_el_abridor_podria_ejecutar_se_rechaza() {
+        // En macOS `open` ejecuta un `.command`, lanza un `.app` (un directorio)
+        // y corre lo asociado a cualquier otra extension. Nada de eso se abre,
+        // exista o no: solo texto (buffer) e imagenes/pdf (abridor).
+        let dir = std::env::temp_dir().join(format!("typebar-follow-exec-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Cosa.app")).unwrap();
+        std::fs::create_dir_all(dir.join("carpeta")).unwrap();
+        std::fs::write(dir.join("instalar.command"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("correr.sh"), b"#!/bin/sh\n").unwrap();
+        let doc = dir.join("a.md");
+        let doc = doc.to_str().unwrap();
+
+        for destino in [
+            "Cosa.app",
+            "carpeta",
+            "instalar.command",
+            "correr.sh",
+            "x.exe",
+        ] {
+            let text = format!("[click]({destino})");
+            assert_eq!(
+                plan_at(doc, &text, "click"),
+                FollowPlan::Refused(dir.join(destino).to_string_lossy().into_owned()),
+                "{destino} no deberia abrirse"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

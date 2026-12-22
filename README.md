@@ -69,8 +69,8 @@ and your text rendered as you type.
 - **Follow links**: `Ctrl-L` (in every preset; also in the palette and the menu)
   follows the link under the cursor. A link to a text file opens it as a buffer,
   resolved relative to the current document; `http`, `https` and `mailto` URLs
-  and non-text files (images, PDFs) go to the system opener — no other URL
-  scheme is ever launched. `[[wikilinks]]` (also `[[note|alias]]` and
+  and images or PDFs go to the system opener. Nothing else is ever launched: no
+  other URL scheme, no directories, no scripts or other file types. `[[wikilinks]]` (also `[[note|alias]]` and
   `[[note#section]]`) resolve by file name across the project, and following one
   that doesn't exist yet starts that note next to the current file.
 - **Live word count** in the status bar (Unicode word boundaries), with a
