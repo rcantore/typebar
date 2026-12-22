@@ -466,6 +466,9 @@ struct AppState {
     /// Autosave: espera de inactividad tras la cual se guardan los buffers con
     /// cambios que ya existen en disco (`[autosave]`). `None` = apagado (default).
     autosave: Option<Duration>,
+    /// Arbol de parseo del ultimo frame: `draw` lo reusa mientras el texto no
+    /// cambie (ver `render::ParseCache`), que es el caso de casi todas las teclas.
+    parse_cache: render::ParseCache,
 }
 
 impl AppState {
@@ -493,6 +496,7 @@ impl AppState {
             menu: None,
             menubar: MenuBar::default(),
             autosave: None,
+            parse_cache: render::ParseCache::default(),
         }
     }
 
@@ -1312,7 +1316,8 @@ fn draw(
         lines,
         no_wrap,
         code_lines,
-    } = render::render_frame(
+    } = render::render_frame_cached(
+        &mut state.parse_cache,
         &text,
         doc.selection_byte_range(),
         &matches,
@@ -2880,6 +2885,43 @@ mod tests {
         state.confirm = Some(Confirm::Quit);
         handle_paste(&mut doc, &state, "pegado");
         assert_eq!(doc.text(), "hola");
+    }
+
+    // --- Cache del arbol de parseo ---------------------------------------------
+
+    #[test]
+    fn draw_solo_reparsea_cuando_cambia_el_texto() {
+        use keybinding::StandardKeymap;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut doc = doc_with("# Titulo\n\nuna linea\notra linea\n");
+        doc.mode = Mode::Insert;
+        let theme = Theme::frappe();
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut state = AppState::new(false);
+        let mut frame = |doc: &Document, state: &mut AppState| {
+            terminal
+                .draw(|f| draw(f, doc, &StandardKeymap, &theme, 2, state, None))
+                .unwrap();
+        };
+
+        frame(&doc, &mut state);
+        // Mover el cursor y abrir el menu no cambian el texto: mismo arbol.
+        doc.move_down();
+        frame(&doc, &mut state);
+        doc.move_right();
+        frame(&doc, &mut state);
+        state.menu = Some(Menu::new(&StandardKeymap));
+        frame(&doc, &mut state);
+        assert_eq!(state.parse_cache.parses(), 1, "sin editar no se reparsea");
+
+        // Una edicion si: un parseo mas, y solo uno.
+        state.menu = None;
+        doc.insert_char('x');
+        frame(&doc, &mut state);
+        frame(&doc, &mut state);
+        assert_eq!(state.parse_cache.parses(), 2);
     }
 
     // --- Barra de menu (F10) -------------------------------------------------

@@ -679,6 +679,9 @@ pub struct RenderOutput {
 
 /// Igual que `render` (mismos argumentos y semantica) pero parsea el documento
 /// UNA sola vez y comparte el arbol entre estilos, tablas y flags de codigo.
+/// Parsea SIEMPRE: es la referencia sin cache para tests y benchmarks; el frame
+/// de produccion va por `render_frame_cached`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame(
     source: &str,
@@ -690,14 +693,109 @@ pub fn render_frame(
     level: u8,
     code_box_width: usize,
 ) -> RenderOutput {
-    let mut parser = MarkdownParser::default();
-    let tree = parser
+    let tree = parse_document(source);
+    render_tree(
+        &tree,
+        source,
+        selection,
+        matches,
+        current,
+        theme,
+        active_line,
+        level,
+        code_box_width,
+    )
+}
+
+/// Parsea el documento completo con tree-sitter-md. Es, por lejos, la etapa mas
+/// cara de un frame (70-75% medido), por eso `ParseCache` evita repetirla.
+fn parse_document(source: &str) -> MarkdownTree {
+    MarkdownParser::default()
         .parse(source.as_bytes(), None)
-        .expect("tree-sitter-md no pudo parsear el documento");
-    let (spans, hide_byte, replace_byte, code_pad) = collect_styles(&tree, source, theme);
+        .expect("tree-sitter-md no pudo parsear el documento")
+}
+
+/// Cache del arbol de parseo ENTRE frames. La mayoria de los frames no cambian
+/// el texto (mover el cursor, scrollear, navegar el menu o la paleta, buscar):
+/// ahi el arbol del frame anterior sirve tal cual y se ahorra el parseo entero.
+///
+/// Una sola entrada, la del ultimo texto renderizado. La clave es el texto
+/// mismo: compararlo es un `memcmp` (microsegundos, contra milisegundos del
+/// parseo) y no deja lugar a un cache desactualizado, cosa que un contador de
+/// revisiones del documento si permitiria si alguna mutacion se olvidara de
+/// incrementarlo. Cambiar de buffer es un miss y un parseo, como cualquier
+/// edicion.
+#[derive(Default)]
+pub struct ParseCache {
+    entry: Option<(String, MarkdownTree)>,
+    /// Cantidad de parseos reales hechos (misses). Solo para tests y benchmarks.
+    parses: usize,
+}
+
+impl ParseCache {
+    /// El arbol de `source`: el cacheado si el texto no cambio, o uno recien
+    /// parseado (que pasa a ser la entrada del cache).
+    fn tree_for(&mut self, source: &str) -> &MarkdownTree {
+        let hit = matches!(&self.entry, Some((cached, _)) if cached == source);
+        if !hit {
+            self.entry = Some((source.to_string(), parse_document(source)));
+            self.parses += 1;
+        }
+        &self.entry.as_ref().expect("recien cargado").1
+    }
+
+    /// Cantidad de parseos reales hechos hasta ahora.
+    #[cfg(test)]
+    pub fn parses(&self) -> usize {
+        self.parses
+    }
+}
+
+/// Igual que `render_frame`, pero reusando el arbol de `cache` cuando `source`
+/// es el mismo texto del frame anterior. Es lo que usa `draw`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame_cached(
+    cache: &mut ParseCache,
+    source: &str,
+    selection: Option<std::ops::Range<usize>>,
+    matches: &[std::ops::Range<usize>],
+    current: Option<usize>,
+    theme: &Theme,
+    active_line: Option<usize>,
+    level: u8,
+    code_box_width: usize,
+) -> RenderOutput {
+    render_tree(
+        cache.tree_for(source),
+        source,
+        selection,
+        matches,
+        current,
+        theme,
+        active_line,
+        level,
+        code_box_width,
+    )
+}
+
+/// Nucleo del render a partir de un arbol YA parseado: lo comparten
+/// `render_frame` (parsea siempre) y `render_frame_cached`.
+#[allow(clippy::too_many_arguments)]
+fn render_tree(
+    tree: &MarkdownTree,
+    source: &str,
+    selection: Option<std::ops::Range<usize>>,
+    matches: &[std::ops::Range<usize>],
+    current: Option<usize>,
+    theme: &Theme,
+    active_line: Option<usize>,
+    level: u8,
+    code_box_width: usize,
+) -> RenderOutput {
+    let (spans, hide_byte, replace_byte, code_pad) = collect_styles(tree, source, theme);
     // Layout de grilla por linea para las tablas (None si la linea no es tabla).
-    let table_lines = collect_tables(&tree, source);
-    let code_lines = code_flags_from_tree(&tree, source);
+    let table_lines = collect_tables(tree, source);
+    let code_lines = code_flags_from_tree(tree, source);
 
     // Estilo por byte. Pintamos los tramos de menor a mayor profundidad, asi
     // el mas profundo (mas especifico) queda arriba.
@@ -1182,6 +1280,51 @@ mod tests {
         assert!(flags[2], "let x = 1;");
         assert!(flags[3], "```");
         assert!(!flags[4], "despues");
+    }
+
+    #[test]
+    fn el_cache_reusa_el_arbol_mientras_el_texto_no_cambia() {
+        let theme = Theme::frappe();
+        let source = "# Titulo\n\nun **parrafo** con `codigo`\n\n```rust\nlet x = 1;\n```\n";
+        let mut cache = ParseCache::default();
+        // Mismo texto, distinta linea activa (mover el cursor) y distinta
+        // seleccion: el arbol se parsea UNA vez y el resultado es identico al
+        // del render sin cache en cada caso.
+        for (active, selection) in [(0, None), (2, None), (5, Some(2..9)), (0, None)] {
+            let cached = render_frame_cached(
+                &mut cache,
+                source,
+                selection.clone(),
+                &[],
+                None,
+                &theme,
+                Some(active),
+                2,
+                40,
+            );
+            let fresh = render_frame(source, selection, &[], None, &theme, Some(active), 2, 40);
+            assert_eq!(cached.lines, fresh.lines, "linea activa {active}");
+            assert_eq!(cached.no_wrap, fresh.no_wrap);
+            assert_eq!(cached.code_lines, fresh.code_lines);
+        }
+        assert_eq!(cache.parses(), 1, "sin cambios de texto no se reparsea");
+    }
+
+    #[test]
+    fn el_cache_reparsea_cuando_el_texto_cambia() {
+        let theme = Theme::frappe();
+        let mut cache = ParseCache::default();
+        let antes = "un parrafo\n";
+        let despues = "# ahora es un titulo\n";
+        render_frame_cached(&mut cache, antes, None, &[], None, &theme, Some(0), 2, 40);
+        let cached = render_frame_cached(&mut cache, despues, None, &[], None, &theme, None, 2, 40);
+        assert_eq!(cache.parses(), 2, "texto distinto: parseo nuevo");
+        // Y el resultado es el del texto NUEVO, no el del arbol viejo.
+        let fresh = render_frame(despues, None, &[], None, &theme, None, 2, 40);
+        assert_eq!(cached.lines, fresh.lines);
+        // Volver al texto anterior tambien reparsea: el cache es de una entrada.
+        render_frame_cached(&mut cache, antes, None, &[], None, &theme, Some(0), 2, 40);
+        assert_eq!(cache.parses(), 3);
     }
 
     #[test]
