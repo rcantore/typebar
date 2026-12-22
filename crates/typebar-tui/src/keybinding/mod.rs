@@ -152,6 +152,12 @@ pub enum Action {
     /// el nuevo preset en la status bar/toolbar y lo persiste en el config. Es
     /// estado de la vista del loop, no del documento; lo maneja `run`.
     CycleKeymapPreset,
+    /// Abrir la barra de menu navegable (`F10`, uniforme en los tres presets):
+    /// las secciones del catalogo de comandos como menus desplegables, cada
+    /// entrada con su atajo real al lado. Como la paleta, opera a nivel del loop
+    /// (`run`): al aceptar, despacha el `Action` elegido por el mismo camino que
+    /// el keymap. Con `[ui] menubar = "off"` no hace nada.
+    OpenMenu,
 }
 
 /// Resultado de resolver una secuencia de teclas contra un keymap.
@@ -257,6 +263,15 @@ fn workspace_ctrl_command(key: KeyEvent) -> Option<Action> {
     }
 }
 
+/// Tecla de la barra de menu, uniforme en los tres presets y en todos los modos:
+/// `F10` (herencia Turbo Pascal / Norton Commander, el mismo linaje que cita la
+/// toolbar). Ningun preset usa teclas de funcion, asi que esta libre en los
+/// tres; a diferencia de Alt, llega igual en cualquier terminal. Cada preset la
+/// consulta PRIMERO en su resolucion de una tecla.
+fn menu_key_command(key: KeyEvent) -> Option<Action> {
+    (key.code == KeyCode::F(10)).then_some(Action::OpenMenu)
+}
+
 /// Etiqueta legible de UN `KeyEvent`, con la misma notacion que la toolbar
 /// (`^S`, `⇧→`, `Home`): prefijo de modificadores + nombre de la tecla. Reusa
 /// `key_code_label` (que ya pone las letras en mayuscula, convencion `^S`).
@@ -287,7 +302,7 @@ pub(crate) fn key_seq_label(keys: &[KeyEvent]) -> String {
 /// Teclas candidatas que el prober prueba contra `resolve` para descubrir a que
 /// accion mapea cada una. Cubre lo que los presets bindean: el ascii imprimible
 /// PLANO primero, luego Ctrl+letra, y las teclas especiales (flechas, Home/End,
-/// PgUp/Dn, Enter, Esc, Tab, Bksp, Del) planas y con Ctrl. No pretende ser
+/// PgUp/Dn, Enter, Esc, Tab, Bksp, Del) planas y con Ctrl, y F1-F12. No pretende ser
 /// exhaustivo de TODO KeyEvent posible, solo del espacio que los presets usan;
 /// alcanza para poblar los atajos de la paleta.
 ///
@@ -327,6 +342,11 @@ fn candidate_keys() -> Vec<KeyEvent> {
     for code in specials {
         v.push(KeyEvent::new(code, KeyModifiers::NONE));
         v.push(KeyEvent::new(code, KeyModifiers::CONTROL));
+    }
+    // Teclas de funcion (planas): la barra de menu vive en F10, y un override
+    // del usuario puede bindear cualquier otra.
+    for n in 1..=12 {
+        v.push(KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE));
     }
     v
 }
@@ -539,6 +559,25 @@ mod tests {
             resolve_view_second(test_support::key(KeyCode::Char('K'))),
             Resolve::Action(Action::CycleKeymapPreset)
         );
+    }
+
+    #[test]
+    fn f10_abre_el_menu_en_los_tres_presets_y_en_todos_los_modos() {
+        let f10 = test_support::key(KeyCode::F(10));
+        for name in PRESETS {
+            let km = keymap_from_name(name);
+            for mode in [Mode::Normal, Mode::Insert, Mode::Visual] {
+                assert_eq!(
+                    km.resolve(mode, &[f10]),
+                    Resolve::Action(Action::OpenMenu),
+                    "preset {name}, modo {mode:?}"
+                );
+            }
+            // Y el prober lo descubre con su etiqueta legible.
+            let map = shortcut_map(km.as_ref());
+            let label = map.iter().find(|(a, _)| *a == Action::OpenMenu);
+            assert_eq!(label.map(|(_, l)| l.as_str()), Some("F10"), "preset {name}");
+        }
     }
 
     #[test]

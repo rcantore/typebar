@@ -6,7 +6,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{
     Action, Hint, Keymap, Resolve, format_hints, has_ctrl, is_format_prefix, is_view_prefix,
-    resolve_format_second, resolve_view_second, view_hints, workspace_ctrl_command,
+    menu_key_command, resolve_format_second, resolve_view_second, view_hints,
+    workspace_ctrl_command,
 };
 use typebar_core::document::Mode;
 
@@ -34,6 +35,10 @@ impl StandardKeymap {
     fn resolve_key(&self, key: KeyEvent) -> Resolve {
         // Shift+flecha extiende la seleccion (las flechas sin shift colapsan).
         if let Some(action) = shift_arrow_select(key) {
+            return Resolve::Action(action);
+        }
+        // F10: barra de menu (uniforme en los tres presets).
+        if let Some(action) = menu_key_command(key) {
             return Resolve::Action(action);
         }
         // Atajos con CONTROL primero (no deben tipearse como texto).
@@ -123,6 +128,9 @@ impl Keymap for StandardKeymap {
         // Formato (`^P`). Nota de ancho: son 7 botones (~89 columnas); en terminales
         // mas angostas que eso el ultimo (Salir) se recorta.
         vec![
+            // Primero el menu: es la superficie de descubrimiento que no exige
+            // vocabulario previo, la puerta de entrada para quien recien llega.
+            Hint::new(Action::OpenMenu, "F10", t(Key::HintMenu)),
             Hint::new(Action::Save, "^S", t(Key::HintSave)),
             Hint::new(Action::OpenPalette, "^A", t(Key::HintPalette)),
             Hint::new(Action::OpenSwitcher, "^E", t(Key::HintSwitcher)),

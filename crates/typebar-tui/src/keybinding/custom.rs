@@ -23,7 +23,7 @@
 //! con modificadores opcionales unidos por `-`, ej: `ctrl-s`, `ctrl-k ctrl-x`,
 //! `shift-right`. Los modificadores validos son `ctrl`/`shift`/`alt`. Las teclas
 //! con nombre: `left right up down enter backspace esc tab space delete home end
-//! pageup pagedown minus plus`; cualquier otra de un solo caracter se toma literal.
+//! pageup pagedown minus plus f1..f12`; cualquier otra de un solo caracter se toma literal.
 //! Una letra combinada con `ctrl` se normaliza a minuscula (convencion de la
 //! terminal: `Ctrl-S` llega como `Char('s') + CONTROL`).
 
@@ -183,6 +183,7 @@ pub(crate) fn key_code_label(code: KeyCode) -> String {
         KeyCode::End => "End".to_string(),
         KeyCode::PageUp => "PgUp".to_string(),
         KeyCode::PageDown => "PgDn".to_string(),
+        KeyCode::F(n) => format!("F{n}"),
         other => format!("{other:?}"),
     }
 }
@@ -286,6 +287,15 @@ fn parse_key_code(s: &str) -> Result<KeyCode, String> {
         "pagedown" => KeyCode::PageDown,
         "minus" => KeyCode::Char('-'),
         "plus" => KeyCode::Char('+'),
+        // Teclas de funcion: `f1` .. `f12`.
+        other
+            if other
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| (1..=12).contains(&n)) =>
+        {
+            KeyCode::F(other[1..].parse().expect("validado arriba"))
+        }
         other => return Err(format!("tecla desconocida: {other:?}")),
     };
     Ok(code)
@@ -340,6 +350,7 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "open-switcher" => Action::OpenSwitcher,
         "open-palette" => Action::OpenPalette,
         "open-theme-picker" => Action::OpenThemePicker,
+        "open-menu" => Action::OpenMenu,
         other => return Err(format!("accion desconocida: {other:?}")),
     };
     Ok(action)

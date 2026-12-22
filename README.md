@@ -57,6 +57,15 @@ and your text rendered as you type.
   `Ctrl-PageDown`/`Ctrl-PageUp` (or click, with `[ui] mouse = true`).
 - **Command palette**: `Ctrl-A` fuzzy-finds any command by name (with its current
   shortcut shown) and runs it — also a handy way to learn the keybindings.
+- **Menu bar on demand**: `F10` (in every preset) opens a navigable menu bar —
+  arrows to move, Enter to run, Esc to close; clickable with `[ui] mouse = true`.
+  Each entry shows the real shortcut of the active preset next to it, so the menu
+  teaches you not to need it. Hidden until invoked by default; `[ui] menubar`
+  can pin it (`"always"`) or turn it off.
+- **Autosave** *(opt-in)*: with `[autosave] enabled = true`, buffers are saved
+  after a few idle seconds and on quit, and the status bar shows when the file
+  was last saved. Files that don't exist on disk yet are never created behind
+  your back.
 - **Live word count** in the status bar (Unicode word boundaries), with a
   selected-words count while text is selected.
 - **Zen / focus mode**: hide all chrome (border, toolbar, status bar) to write
@@ -211,9 +220,20 @@ locale = "en"
 # Defaults to 2; invalid values fall back to 2.
 wysiwyg_level = 2
 
-# Mouse capture: enables clicking the buffer tabs. Off by default (keeps the
-# terminal's native text selection).
+# Mouse capture: enables clicking the buffer tabs and the menu bar. Off by
+# default (keeps the terminal's native text selection).
 mouse = false
+
+# Menu bar (F10): "on-demand" (default, hidden until F10) | "always" (pinned on
+# the top row, except in zen/whitepaper) | "off" (F10 does nothing).
+menubar = "on-demand"
+
+[autosave]
+# Save automatically after `delay` idle seconds, and on quit. Off by default.
+# Only touches files that already exist on disk: a new, never-saved buffer is
+# not created until you save it yourself.
+enabled = false
+delay = 5
 ```
 
 **Preset resolution precedence:** `--keys` flag → config `preset` → built-in
@@ -224,7 +244,8 @@ Bindable actions include `cursor-{left,right,up,down}`, `line-{start,end}`,
 `insert-after`, `open-line-below`, `select-{left,right,up,down}`,
 `delete-selection`, `delete-char`, `backspace`, `insert-newline`,
 `toggle-{bold,italic,code}`, `undo`, `redo`, `yank`, `paste`, `search`,
-`replace`, `save`, `save-and-quit`, and `quit`.
+`replace`, `save`, `save-and-quit`, `quit`, and `open-menu`. Keys can be named
+`f1`…`f12` besides the usual `ctrl-s`, `shift-right`, etc.
 
 ## Development
 

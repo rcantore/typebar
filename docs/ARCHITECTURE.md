@@ -461,7 +461,9 @@ typebar/
       - render.rs
       - config.rs
       - overlay.rs
+      - commands.rs       # catalogo de comandos (fuente unica de paleta y menu)
       - palette.rs
+      - menu.rs           # barra de menu navegable (F10)
       - switcher.rs
       - tabs.rs
       - keybinding/       # parser, presets (standard, vim, wordstar), overrides

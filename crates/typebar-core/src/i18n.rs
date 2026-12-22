@@ -118,6 +118,12 @@ pub enum Key {
     SwitcherEmpty,
     /// Paleta de comandos ("Comandos…" / "Commands…").
     HintPalette,
+    /// Barra de menu navegable (`F10`): label del hint de la toolbar.
+    HintMenu,
+    /// Ayuda de navegacion de la barra de menu, a la derecha de la barra
+    /// mientras esta abierta. Solo las teclas, sin verbos: tiene que entrar al
+    /// lado de los titulos en una terminal de 80 columnas, en los dos idiomas.
+    MenuHints,
     /// Prompt del box de la paleta de comandos ("comando:" / "command:").
     PalettePrompt,
     /// Footer de ayuda al pie de los pickers flotantes (paleta y switcher): las
@@ -262,6 +268,10 @@ pub fn t_for(locale: Locale, key: Key) -> &'static str {
         (Locale::En, Key::SwitcherEmpty) => "(no matches)",
         (Locale::Es, Key::HintPalette) => "Comandos…",
         (Locale::En, Key::HintPalette) => "Commands…",
+        (Locale::Es, Key::HintMenu) => "Menu",
+        (Locale::En, Key::HintMenu) => "Menu",
+        (Locale::Es, Key::MenuHints) => "←→ ↑↓ · Enter · Esc",
+        (Locale::En, Key::MenuHints) => "←→ ↑↓ · Enter · Esc",
         (Locale::Es, Key::PalettePrompt) => "comando:",
         (Locale::En, Key::PalettePrompt) => "command:",
         (Locale::Es, Key::PickerHints) => "↑↓ mover · Enter elegir · Esc cerrar",
@@ -411,6 +421,40 @@ pub fn keymap_set_to(name: &str) -> String {
     }
 }
 
+// --- Autosave -----------------------------------------------------------------
+
+/// "autosave failed: {err}": el guardado automatico fallo (va al flash; el
+/// buffer sigue dirty, asi que no se pierde nada).
+pub fn autosave_failed(err: impl std::fmt::Display) -> String {
+    match locale() {
+        Locale::Es => format!("fallo el autoguardado: {err}"),
+        Locale::En => format!("autosave failed: {err}"),
+    }
+}
+
+/// Indicador de la status bar de cuando se guardo por ultima vez, a partir de
+/// los segundos transcurridos: "saved just now" (menos de un minuto), "saved 3
+/// min ago", "saved 2 h ago". Granularidad de minutos a proposito: el indicador
+/// no tiene que bailar en pantalla.
+pub fn saved_ago(secs: u64) -> String {
+    saved_ago_for(locale(), secs)
+}
+
+/// Nucleo puro de `saved_ago` (los tests trabajan contra esta, sin depender del
+/// locale global).
+pub fn saved_ago_for(locale: Locale, secs: u64) -> String {
+    let mins = secs / 60;
+    let hours = mins / 60;
+    match locale {
+        Locale::Es if mins == 0 => "guardado recien".to_string(),
+        Locale::En if mins == 0 => "saved just now".to_string(),
+        Locale::Es if hours == 0 => format!("guardado hace {mins} min"),
+        Locale::En if hours == 0 => format!("saved {mins} min ago"),
+        Locale::Es => format!("guardado hace {hours} h"),
+        Locale::En => format!("saved {hours} h ago"),
+    }
+}
+
 // --- Contador de palabras (status bar) --------------------------------------
 
 /// Label "word(s)" / "palabra(s)" segun locale y singular/plural. Privado: el
@@ -445,6 +489,18 @@ mod tests {
         // obtienen `Es` automaticamente via `from_env` cuando $LANG arranca con
         // `es_*`. Esto no rompe el caso 'sistema en español': se usa Es igual.
         assert_eq!(Locale::default(), Locale::En);
+    }
+
+    #[test]
+    fn saved_ago_usa_granularidad_de_minutos_y_horas() {
+        assert_eq!(saved_ago_for(Locale::En, 0), "saved just now");
+        assert_eq!(saved_ago_for(Locale::En, 59), "saved just now");
+        assert_eq!(saved_ago_for(Locale::En, 60), "saved 1 min ago");
+        assert_eq!(saved_ago_for(Locale::En, 59 * 60 + 59), "saved 59 min ago");
+        assert_eq!(saved_ago_for(Locale::En, 2 * 3600), "saved 2 h ago");
+        assert_eq!(saved_ago_for(Locale::Es, 10), "guardado recien");
+        assert_eq!(saved_ago_for(Locale::Es, 180), "guardado hace 3 min");
+        assert_eq!(saved_ago_for(Locale::Es, 3600), "guardado hace 1 h");
     }
 
     #[test]

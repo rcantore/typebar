@@ -17,3 +17,19 @@
 # El comando *Ciclar keybindings* (Ctrl-O K) cambia el preset en vivo y
 # actualiza este valor.
 preset = "standard"
+
+[ui]
+# Barra de menu navegable (F10). Valores validos:
+#   "on-demand" -> oculta hasta que se la invoca con F10 (default).
+#   "always"    -> fija en la fila de arriba (salvo en zen y whitepaper).
+#   "off"       -> desactivada: F10 no hace nada.
+menubar = "on-demand"
+
+[autosave]
+# Guardado automatico: tras `delay` segundos sin tocar una tecla (y al salir)
+# se guardan los buffers con cambios. Apagado por default.
+#
+# Solo toca archivos que ya existen en disco: un buffer nuevo, todavia sin
+# guardar, no se crea hasta que lo guardes vos.
+enabled = false
+delay = 5

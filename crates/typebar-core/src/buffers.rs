@@ -169,6 +169,36 @@ impl Workspace {
         }
         Ok(())
     }
+
+    /// `true` si hay algun buffer que el autosave guardaria: con cambios sin
+    /// guardar (`dirty`) Y ya existente en disco (`persisted`). Los untitled y
+    /// los paths nuevos todavia sin guardar quedan afuera: el autosave nunca
+    /// crea un archivo que el usuario no pidio.
+    pub fn has_autosavable(&self) -> bool {
+        self.docs.iter().any(|d| d.dirty && d.persisted())
+    }
+
+    /// Autosave: guarda los buffers `dirty` que ya existen en disco (ver
+    /// `has_autosavable`) y devuelve cuantos guardo. A diferencia de
+    /// `save_all_dirty`, NO corta en el primer error: intenta todos y devuelve el
+    /// primer error que hubo (los que fallaron siguen dirty, asi el prompt de
+    /// salida los sigue cubriendo).
+    pub fn autosave(&mut self) -> io::Result<usize> {
+        let mut saved = 0;
+        let mut first_err = None;
+        for doc in self.docs.iter_mut().filter(|d| d.dirty && d.persisted()) {
+            match doc.save() {
+                Ok(()) => saved += 1,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(saved),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +267,57 @@ mod tests {
             !limpio.exists(),
             "un buffer limpio no deberia reescribirse en disco"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_guarda_solo_los_dirty_que_ya_existen_en_disco() {
+        let dir = std::env::temp_dir().join(format!("typebar-ws-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let en_disco = dir.join("en-disco.md");
+        let nuevo = dir.join("nuevo.md");
+
+        // Dirty y persistido (doc_with arranca "ya en disco"): se autoguarda.
+        let mut d0 = doc_with("con cambios");
+        d0.path = en_disco.clone();
+        d0.dirty = true;
+        // Dirty pero nunca guardado (untitled): el autosave NO lo crea.
+        let mut d1 = Document::empty(&nuevo);
+        d1.insert_char('x');
+        assert!(d1.dirty && !d1.persisted());
+        let mut ws = ws_from(vec![d0, d1]);
+
+        assert!(ws.has_autosavable());
+        assert_eq!(ws.autosave().unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&en_disco).unwrap(), "con cambios");
+        assert!(!nuevo.exists(), "el autosave no debe crear archivos nuevos");
+        // El untitled sigue dirty (lo cubre el prompt de salida), pero ya no hay
+        // nada que el autosave pueda guardar.
+        assert_eq!(ws.dirty_count(), 1);
+        assert!(!ws.has_autosavable());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_con_un_error_igual_guarda_el_resto() {
+        let dir = std::env::temp_dir().join(format!("typebar-ws-auto-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.md");
+
+        // Un path cuyo directorio no existe: el guardado falla.
+        let mut roto = doc_with("no se puede");
+        roto.path = dir.join("no-existe").join("roto.md");
+        roto.dirty = true;
+        let mut bien = doc_with("este si");
+        bien.path = ok.clone();
+        bien.dirty = true;
+        let mut ws = ws_from(vec![roto, bien]);
+
+        assert!(ws.autosave().is_err(), "debe reportar el error");
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "este si");
+        assert_eq!(ws.dirty_count(), 1, "el que fallo sigue dirty");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

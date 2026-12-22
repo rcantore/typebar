@@ -12,8 +12,10 @@
 //! (modeless con chords tipo `Ctrl-K S`) opt-in via el flag `--keys`. El loop
 //! acumula teclas en un buffer `pending` para resolver secuencias multi-tecla.
 
+mod commands;
 mod config;
 mod keybinding;
+mod menu;
 mod overlay;
 mod palette;
 mod render;
@@ -27,9 +29,11 @@ use typebar_core::document::{Document, Mode};
 use typebar_core::markdown::InlineKind;
 use typebar_core::{buffers, export, files, i18n};
 
+use config::MenuBar;
 use keybinding::{
     Action, Binding, CustomKeymap, Keymap, Resolve, keymap_from_name, next_preset, parse_binding,
 };
+use menu::{Menu, MenuOutcome};
 use overlay::Overlay;
 use palette::{Palette, PaletteOutcome};
 use switcher::{Switcher, SwitcherOutcome};
@@ -43,6 +47,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph};
+use std::time::{Duration, Instant};
 
 const DEFAULT_PATH: &str = "scratch.md";
 const DEFAULT_PRESET: &str = "standard";
@@ -355,7 +360,11 @@ fn main() -> std::io::Result<()> {
         },
         configured_is_light,
         base_theme_id,
-        wysiwyg_level,
+        RunOptions {
+            wysiwyg_level,
+            menubar: config.ui.resolved_menubar(),
+            autosave: config.autosave.resolved_delay(),
+        },
     );
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
@@ -447,6 +456,16 @@ struct AppState {
     /// Prompt de confirmacion modal activo (None = edicion normal). Mientras vive,
     /// `run` le entrega las teclas y dibuja su linea en lugar de la status bar.
     confirm: Option<Confirm>,
+    /// Barra de menu abierta (None = cerrada). Mientras vive, `run` le entrega
+    /// las teclas (y los clicks); al aceptar, despacha el Action por el mismo
+    /// camino que el keymap. Tapa el editor como los pickers.
+    menu: Option<Menu>,
+    /// Modo de la barra de menu (`[ui] menubar`): on-demand, siempre visible u
+    /// off. Fijo durante el run; default on-demand.
+    menubar: MenuBar,
+    /// Autosave: espera de inactividad tras la cual se guardan los buffers con
+    /// cambios que ya existen en disco (`[autosave]`). `None` = apagado (default).
+    autosave: Option<Duration>,
 }
 
 impl AppState {
@@ -471,7 +490,67 @@ impl AppState {
             theme_id: theme::DEFAULT_THEME.to_string(),
             flash: None,
             confirm: None,
+            menu: None,
+            menubar: MenuBar::default(),
+            autosave: None,
         }
+    }
+
+    /// `true` si la barra de menu ocupa su fila fija arriba: solo con `[ui]
+    /// menubar = "always"` y fuera de zen/whitepaper (ahi se suprime, aunque
+    /// siga invocable con `F10`). Lo comparten `draw` (layout) y `run` (en que
+    /// fila caen los clicks).
+    fn menubar_fixed(&self) -> bool {
+        self.menubar == MenuBar::Always && !self.zen && !self.whitepaper
+    }
+
+    /// `true` si hay algo modal abierto que se queda con el input (prompt,
+    /// paleta, pickers, overlay de busqueda o el menu): ahi no se pega texto ni
+    /// se abre el menu con un click.
+    fn modal_open(&self) -> bool {
+        self.confirm.is_some()
+            || self.palette.is_some()
+            || self.theme_picker.is_some()
+            || self.switcher.is_some()
+            || self.overlay.is_some()
+            || self.menu.is_some()
+    }
+}
+
+/// Opciones fijas durante el run que salen del config (no cambian en runtime).
+/// Agrupadas para no threadear params sueltos por `run`.
+struct RunOptions {
+    /// Nivel WYSIWYG (1 o 2).
+    wysiwyg_level: u8,
+    /// Modo de la barra de menu (`[ui] menubar`).
+    menubar: MenuBar,
+    /// Espera de inactividad del autosave (`None` = apagado).
+    autosave: Option<Duration>,
+}
+
+/// Cada cuanto se redibuja en reposo para refrescar el "guardado hace N min" de
+/// la status bar (solo con el autosave activo y algo ya guardado). El indicador
+/// tiene granularidad de minutos, asi que medio minuto alcanza.
+const SAVED_INDICATOR_TICK: Duration = Duration::from_secs(30);
+
+/// Cuanto puede bloquear el loop esperando input antes de despertarse solo.
+/// `None` = bloquear hasta la proxima tecla (el caso de siempre, sin autosave).
+/// Con algo por autoguardar, lo que falte para cumplir `delay` de inactividad
+/// (`idle` es el tiempo desde el ultimo input); si no, y el indicador de
+/// guardado esta en pantalla, el tick que lo refresca.
+fn wait_timeout(
+    autosave: Option<Duration>,
+    pending_save: bool,
+    indicator_visible: bool,
+    idle: Duration,
+) -> Option<Duration> {
+    let delay = autosave?;
+    if pending_save {
+        Some(delay.saturating_sub(idle))
+    } else if indicator_visible {
+        Some(SAVED_INDICATOR_TICK)
+    } else {
+        None
     }
 }
 
@@ -506,7 +585,7 @@ fn run(
     mut themes: Themes,
     light_on: bool,
     theme_id: String,
-    wysiwyg_level: u8,
+    opts: RunOptions,
 ) -> std::io::Result<()> {
     // Los buffers abiertos. El editor siempre opera sobre el activo
     // (`workspace.active*`); el multi-archivo es transparente para draw/acciones/
@@ -517,6 +596,11 @@ fn run(
     // El theme base configurado (para el marcador "actual" del theme picker y para
     // la persistencia del theme elegido).
     state.theme_id = theme_id;
+    state.menubar = opts.menubar;
+    state.autosave = opts.autosave;
+    let wysiwyg_level = opts.wysiwyg_level;
+    // Momento del ultimo input: el autosave dispara tras `delay` de inactividad.
+    let mut last_input = Instant::now();
 
     loop {
         // Theme activo (owned; `Theme` es `Copy`, asi que copiarlo es barato). Base:
@@ -575,16 +659,76 @@ fn run(
         // el frame siguiente, siempre antes de procesar teclas.
         workspace.active_mut().set_wrap_width(state.wrap_width);
 
-        let ev = event::read()?;
-        // Click izquierdo en la fila de tabs (y=0): cambia de buffer. Si la captura
-        // del mouse esta off (el default), estos eventos no llegan nunca.
-        if let Event::Mouse(me) = ev {
-            if me.kind == MouseEventKind::Down(MouseButton::Left)
-                && me.row == 0
-                && let Some(hit) = tab_hits.iter().find(|t| t.cols.contains(&me.column))
+        // Esperar input. Sin autosave (el default) bloquea hasta la proxima
+        // tecla, como siempre. Con autosave, se despierta solo cuando se cumple
+        // la inactividad para guardar (o para refrescar el "guardado hace N min").
+        // Con un prompt de confirmacion abierto NO se autoguarda: el usuario esta
+        // decidiendo justamente si guardar o descartar.
+        let pending_save = state.confirm.is_none() && workspace.has_autosavable();
+        let timeout = wait_timeout(
+            state.autosave,
+            pending_save,
+            workspace.active().last_saved().is_some(),
+            last_input.elapsed(),
+        );
+        if let Some(timeout) = timeout
+            && !event::poll(timeout)?
+        {
+            if let Some(delay) = state.autosave
+                && pending_save
+                && last_input.elapsed() >= delay
             {
-                workspace.switch_to(hit.index);
-                state.scroll = 0;
+                // Un error NO tumba el editor ni pierde nada: se avisa en el flash
+                // y los buffers siguen dirty (los cubre el prompt de salida).
+                if let Err(e) = workspace.autosave() {
+                    state.flash = Some(i18n::autosave_failed(e));
+                }
+                // Reiniciar la cuenta tambien si fallo: reintenta tras otro
+                // `delay` en vez de girar en caliente.
+                last_input = Instant::now();
+            }
+            continue; // redibujar (indicador de guardado / flash)
+        }
+        let ev = event::read()?;
+        last_input = Instant::now();
+        // Click izquierdo. Si la captura del mouse esta off (el default), estos
+        // eventos no llegan nunca.
+        if let Event::Mouse(me) = ev {
+            if me.kind == MouseEventKind::Down(MouseButton::Left) {
+                // La barra de menu fija ocupa la fila 0 y empuja las tabs a la 1.
+                let menubar_fixed = state.menubar_fixed();
+                let tabs_row = u16::from(menubar_fixed);
+                if let Some(menu) = state.menu.as_mut() {
+                    // Menu abierto: titulo = cambia de seccion, item = lo ejecuta,
+                    // afuera = cierra.
+                    let size = terminal.size()?;
+                    let area = Rect::new(0, 0, size.width, size.height);
+                    match menu.click(area, me.column, me.row) {
+                        MenuOutcome::Stay => {}
+                        MenuOutcome::Cancel => state.menu = None,
+                        MenuOutcome::Accept(action) => {
+                            state.menu = None;
+                            if dispatch_and_settle(action, &mut workspace, &mut keys, &mut state) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                } else if menubar_fixed && me.row == 0 {
+                    // Click en un titulo de la barra fija: abre el menu ahi.
+                    if !state.modal_open()
+                        && let Some(section) = menu::bar_hit(0, me.column)
+                    {
+                        let mut menu = Menu::new(keys.keymap.as_ref());
+                        menu.select_section(section);
+                        state.menu = Some(menu);
+                    }
+                } else if me.row == tabs_row
+                    && let Some(hit) = tab_hits.iter().find(|t| t.cols.contains(&me.column))
+                {
+                    // Click en la fila de tabs: cambia de buffer.
+                    workspace.switch_to(hit.index);
+                    state.scroll = 0;
+                }
             }
             continue;
         }
@@ -659,15 +803,25 @@ fn run(
                 PaletteOutcome::Cancel => state.palette = None,
                 PaletteOutcome::Accept(action) => {
                     state.palette = None;
-                    let before = workspace.active_index();
-                    match dispatch_action(action, &mut workspace, &mut keys, &mut state) {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        // Un error (de guardado) NO tumba el editor: se muestra y sigue.
-                        Err(e) => state.flash = Some(format!("save failed: {e}")),
+                    if dispatch_and_settle(action, &mut workspace, &mut keys, &mut state) {
+                        return Ok(());
                     }
-                    if workspace.active_index() != before {
-                        state.scroll = 0; // el buffer recien enfocado arranca arriba
+                }
+            }
+            continue;
+        }
+
+        // Con el menu abierto, las teclas las consume el menu (flechas navegan
+        // secciones e items, Enter ejecuta, Esc/F10 cierran). Al aceptar, mismo
+        // camino que la paleta y el keymap.
+        if let Some(menu) = state.menu.as_mut() {
+            match menu.handle_key(key) {
+                MenuOutcome::Stay => {}
+                MenuOutcome::Cancel => state.menu = None,
+                MenuOutcome::Accept(action) => {
+                    state.menu = None;
+                    if dispatch_and_settle(action, &mut workspace, &mut keys, &mut state) {
+                        return Ok(());
                     }
                 }
             }
@@ -746,19 +900,12 @@ fn run(
         match keys.keymap.resolve(workspace.active().mode, &state.pending) {
             Resolve::Action(action) => {
                 state.pending.clear();
-                // Despachamos por el mismo helper que usa la paleta, asi un action
-                // resuelto por el keymap y uno elegido en la paleta recorren un
-                // unico camino (sin duplicar la logica de overlays/zen/switcher).
-                // Un error (de guardado) NO tumba el editor: se muestra y sigue. Si
-                // la accion cambio de buffer, se resetea el scroll compartido.
-                let before = workspace.active_index();
-                match dispatch_action(action, &mut workspace, &mut keys, &mut state) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(e) => state.flash = Some(format!("save failed: {e}")),
-                }
-                if workspace.active_index() != before {
-                    state.scroll = 0;
+                // Despachamos por el mismo helper que usan la paleta y el menu, asi
+                // un action resuelto por el keymap y uno elegido en esas superficies
+                // recorren un unico camino (sin duplicar la logica de overlays/zen/
+                // switcher).
+                if dispatch_and_settle(action, &mut workspace, &mut keys, &mut state) {
+                    return Ok(());
                 }
             }
             // La secuencia es prefijo de un chord: esperar mas teclas.
@@ -770,16 +917,34 @@ fn run(
     }
 }
 
+/// Despacha `action` (ver `dispatch_action`) y acomoda el estado del loop
+/// alrededor: un error (de guardado) NO tumba el editor, se muestra en el flash y
+/// se sigue; si la accion cambio de buffer, el recien enfocado arranca arriba
+/// (se resetea el scroll compartido). Devuelve `true` si hay que salir del
+/// editor. Es el camino unico por el que pasan el keymap, la paleta y el menu.
+fn dispatch_and_settle(
+    action: Action,
+    workspace: &mut buffers::Workspace,
+    keys: &mut KeymapState,
+    state: &mut AppState,
+) -> bool {
+    let before = workspace.active_index();
+    match dispatch_action(action, workspace, keys, state) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(e) => state.flash = Some(format!("save failed: {e}")),
+    }
+    if workspace.active_index() != before {
+        state.scroll = 0;
+    }
+    false
+}
+
 /// Pegado de la terminal (bracketed paste): inserta `text` literal en el documento
 /// activo, sin importar el preset ni el modo (en vim Normal NO se interpreta como
-/// comandos). Con cualquier overlay/prompt/picker abierto se ignora.
+/// comandos). Con cualquier overlay/prompt/picker/menu abierto se ignora.
 fn handle_paste(doc: &mut Document, state: &AppState, text: &str) {
-    if state.confirm.is_some()
-        || state.palette.is_some()
-        || state.theme_picker.is_some()
-        || state.switcher.is_some()
-        || state.overlay.is_some()
-    {
+    if state.modal_open() {
         return;
     }
     doc.insert_str(text);
@@ -800,6 +965,20 @@ fn dispatch_action(
     keys: &mut KeymapState,
     state: &mut AppState,
 ) -> std::io::Result<bool> {
+    // Con el autosave activo, salir o cerrar un buffer primero vuelca lo que el
+    // autosave iba a guardar de todos modos (si no, salir dentro de la ventana de
+    // inactividad preguntaria por cambios que estaban a segundos de guardarse
+    // solos). El prompt de abajo queda para lo que el autosave no cubre: los
+    // buffers sin archivo todavia. Si el volcado falla se ignora aca: el buffer
+    // sigue dirty y lo ataja el prompt.
+    if state.autosave.is_some()
+        && matches!(
+            action,
+            Action::Quit | Action::SaveAndQuit | Action::CloseBuffer
+        )
+    {
+        let _ = workspace.autosave();
+    }
     match action {
         // Salir con cambios sin guardar NO sale: abre el prompt modal (lo
         // resuelve `run`), que ofrece guardar todo, descartar o cancelar. El
@@ -897,6 +1076,13 @@ fn dispatch_action(
         // Abrir la paleta de comandos. Como `OpenPalette` se excluye del catalogo
         // de comandos, no hay forma de recursar desde la propia paleta.
         Action::OpenPalette => state.palette = Some(Palette::new(keys.keymap.as_ref())),
+        // Abrir la barra de menu (`F10`), salvo que este desactivada por config.
+        // En zen/whitepaper la barra fija se suprime, pero sigue invocable.
+        Action::OpenMenu => {
+            if state.menubar != MenuBar::Off {
+                state.menu = Some(Menu::new(keys.keymap.as_ref()));
+            }
+        }
         // Abrir el theme picker. El "actual" que marca es lo que se ve ahora: papel
         // o claro si algun toggle de vista esta activo, si no la base oscura.
         Action::OpenThemePicker => {
@@ -973,8 +1159,10 @@ fn draw(
     // montan ENCIMA del editor: primero se dibuja el editor normal (queda de fondo)
     // y al final el overlay lo atenua y pinta su box centrado. Mientras haya un
     // overlay abierto el editor no debe mostrar su cursor (lo tapa el popup).
-    let overlay_active =
-        state.palette.is_some() || state.switcher.is_some() || state.theme_picker.is_some();
+    let overlay_active = state.palette.is_some()
+        || state.switcher.is_some()
+        || state.theme_picker.is_some()
+        || state.menu.is_some();
 
     // Snapshot de los flags de vista que se leen varias veces aca; evita tener
     // `&state` vivo mientras mas abajo se mutan `state.scroll`/`viewport_height`.
@@ -989,33 +1177,26 @@ fn draw(
     // zen: editor (resto) + linea separadora + toolbar + status bar. Como el editor
     // ya no lleva marco (chrome minimal), la separadora (una regla tenue) marca el
     // "piso" de la zona de escritura y la despega del menu/estado.
-    let (tabs_area, editor_area, sep_area, hints_area, status_area) = if zen {
+    let (menubar_area, tabs_area, editor_area, sep_area, hints_area, status_area) = if zen {
         // En zen reservamos la ultima linea para el minibuffer cuando hay un overlay
         // de busqueda O un prompt de confirmacion activo: si no, el prompt seria
         // invisible y las teclas "no responderian" sin explicacion.
         if state.overlay.is_some() || state.confirm.is_some() {
             let [editor, mini] =
                 Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
-            (None, editor, None, None, Some(mini))
+            (None, None, editor, None, None, Some(mini))
         } else {
-            (None, frame.area(), None, None, None)
+            (None, None, frame.area(), None, None, None)
         }
-    } else if tabs.is_some() {
-        // Con tabs (>=2 buffers) reservamos una fila ARRIBA de todo para la barra.
-        // Abajo: regla (piso de escritura) + toolbar + gap + status. La regla despega
-        // el texto del chrome; el gap despega la toolbar del status.
-        let [tabs_a, editor, sep, hints, _gap, status] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
-        (Some(tabs_a), editor, Some(sep), Some(hints), Some(status))
     } else {
-        let [editor, sep, hints, _gap, status] = Layout::vertical([
+        // Arriba de todo, dos filas OPCIONALES (alto 0 si no van): la barra de
+        // menu fija (`[ui] menubar = "always"`) y la barra de tabs (>=2 buffers).
+        // Abajo: regla (piso de escritura) + toolbar + gap + status. La regla
+        // despega el texto del chrome; el gap despega la toolbar del status.
+        let menubar_fixed = state.menubar_fixed();
+        let [menubar, tabs_a, editor, sep, hints, _gap, status] = Layout::vertical([
+            Constraint::Length(u16::from(menubar_fixed)),
+            Constraint::Length(u16::from(tabs.is_some())),
             Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1023,7 +1204,14 @@ fn draw(
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        (None, editor, Some(sep), Some(hints), Some(status))
+        (
+            menubar_fixed.then_some(menubar),
+            tabs.is_some().then_some(tabs_a),
+            editor,
+            Some(sep),
+            Some(hints),
+            Some(status),
+        )
     };
 
     // Whitepaper: el editor no ocupa todo el ancho sino una columna centrada de
@@ -1035,6 +1223,12 @@ fn draw(
     } else {
         editor_area
     };
+
+    // Barra de menu fija (si va): solo los titulos, atenuados. Con el menu
+    // abierto, `Menu::render` la repinta encima con el titulo activo.
+    if let Some(area) = menubar_area {
+        menu::render_bar(frame, area, theme);
+    }
 
     // Barra de tabs (si la hay): la fila reservada arriba.
     if let (Some(area), Some(line)) = (tabs_area, tabs) {
@@ -1177,7 +1371,13 @@ fn draw(
     // oculta (hints_area = None).
     if let Some(hints_area) = hints_area {
         frame.render_widget(
-            hints_bar(keymap, doc.mode, &state.pending, theme),
+            hints_bar(
+                keymap,
+                doc.mode,
+                &state.pending,
+                theme,
+                state.menubar != MenuBar::Off,
+            ),
             hints_area,
         );
     }
@@ -1207,7 +1407,16 @@ fn draw(
                 status_area,
             );
         } else {
-            frame.render_widget(status_bar(doc, keymap, &state.pending), status_area);
+            // Con el autosave activo, la status bar dice cuando se guardo por
+            // ultima vez (cualquier guardado: manual o automatico).
+            let saved = state
+                .autosave
+                .and(doc.last_saved())
+                .map(|at| i18n::saved_ago(at.elapsed().as_secs()));
+            frame.render_widget(
+                status_bar(doc, keymap, &state.pending, saved.as_deref()),
+                status_area,
+            );
         }
     }
 
@@ -1240,10 +1449,12 @@ fn draw(
         }
     }
 
-    // Overlays flotantes (paleta / switcher / theme picker): se montan al FINAL
-    // para quedar por encima del editor ya dibujado, atenuandolo de fondo.
+    // Overlays flotantes (menu / paleta / switcher / theme picker): se montan al
+    // FINAL para quedar por encima del editor ya dibujado, atenuandolo de fondo.
     // Mutuamente excluyentes.
-    if let Some(pal) = state.palette.as_ref() {
+    if let Some(menu) = state.menu.as_ref() {
+        menu.render(frame, theme);
+    } else if let Some(pal) = state.palette.as_ref() {
         pal.render(frame, theme);
     } else if let Some(sw) = state.switcher.as_ref() {
         sw.render(frame, theme);
@@ -1262,11 +1473,15 @@ fn draw(
 /// por el prefijo (ej `^P ▸`). Si no, muestra los atajos top-level del modo. Los
 /// keybindings remapeados ya vienen reflejados en `keymap.hints`. Si no entran
 /// todos, ratatui los trunca al ancho.
+///
+/// `menu_enabled` en `false` (`[ui] menubar = "off"`) saca el hint de `F10`: la
+/// barra no anuncia una tecla que no hace nada.
 fn hints_bar(
     keymap: &dyn Keymap,
     mode: Mode,
     pending: &[KeyEvent],
     theme: &Theme,
+    menu_enabled: bool,
 ) -> Line<'static> {
     // El boton entero comparte el fondo; la tecla ademas lleva acento y negrita.
     let button = Style::default().bg(theme.toolbar_button_bg);
@@ -1279,7 +1494,10 @@ fn hints_bar(
         keymap.chord_hints(mode, pending)
     };
     let in_chord = !chord.is_empty();
-    let hints = if in_chord { chord } else { keymap.hints(mode) };
+    let mut hints = if in_chord { chord } else { keymap.hints(mode) };
+    if !menu_enabled {
+        hints.retain(|h| h.action != Some(Action::OpenMenu));
+    }
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     // En un chord, anteponer el prefijo (ej `^P ▸`) como contexto.
@@ -1305,8 +1523,14 @@ fn hints_bar(
 }
 
 /// Construye la barra de estado: preset, modo (solo si es modal), path, dirty,
-/// chord en curso y linea:col.
-fn status_bar(doc: &Document, keymap: &dyn Keymap, pending: &[KeyEvent]) -> Line<'static> {
+/// chord en curso y, a la derecha, cuando se guardo por ultima vez (`saved`, solo
+/// con el autosave activo), palabras y linea:col.
+fn status_bar(
+    doc: &Document,
+    keymap: &dyn Keymap,
+    pending: &[KeyEvent],
+    saved: Option<&str>,
+) -> Line<'static> {
     // El modo solo tiene sentido en presets modales (Vim); en modeless no se
     // muestra "NORMAL/INSERT" porque no existen.
     let left = if keymap.is_modal() {
@@ -1335,7 +1559,14 @@ fn status_bar(doc: &Document, keymap: &dyn Keymap, pending: &[KeyEvent]) -> Line
         Some(sel) => i18n::words_count_selection(sel, doc.word_count()),
         None => i18n::words_count(doc.word_count()),
     };
-    let right = format!(" {} · {}:{} ", words, doc.line + 1, doc.display_col() + 1);
+    let saved = saved.map(|s| format!("{s} · ")).unwrap_or_default();
+    let right = format!(
+        " {}{} · {}:{} ",
+        saved,
+        words,
+        doc.line + 1,
+        doc.display_col() + 1
+    );
     // Margen de 1 espacio SIN fondo antes del pill, para que el pill del status
     // arranque en la misma columna que el primer boton de la toolbar (que tambien
     // lleva 1 espacio de margen). Asi los bordes izquierdos quedan alineados.
@@ -1457,6 +1688,7 @@ fn apply_action(
         | Action::CloseBuffer
         | Action::OpenSwitcher
         | Action::OpenPalette
+        | Action::OpenMenu
         | Action::OpenThemePicker
         | Action::CycleKeymapPreset => {}
     }
@@ -2382,7 +2614,7 @@ mod tests {
         use keybinding::StandardKeymap;
         let doc = doc_with("uno dos tres");
         let km = StandardKeymap;
-        let line = status_bar(&doc, &km, &[]);
+        let line = status_bar(&doc, &km, &[], None);
         let text = line_to_string(&line);
         assert!(text.contains("3 words"), "deberia mostrar el total: {text}");
         // Sin seleccion no aparece el formato "N/M".
@@ -2403,7 +2635,7 @@ mod tests {
         doc.extend_right();
         doc.extend_right();
         let km = StandardKeymap;
-        let line = status_bar(&doc, &km, &[]);
+        let line = status_bar(&doc, &km, &[], None);
         let text = line_to_string(&line);
         assert!(
             text.contains("1/3 words"),
@@ -2419,7 +2651,7 @@ mod tests {
         doc.insert_char('!'); // ensucia el doc
         assert!(doc.dirty, "el doc deberia quedar dirty tras editar");
         let km = StandardKeymap;
-        let line = status_bar(&doc, &km, &[]);
+        let line = status_bar(&doc, &km, &[], None);
         let text = line_to_string(&line);
         assert!(
             text.contains("[+]"),
@@ -2570,6 +2802,7 @@ mod tests {
                 bind: Vec::new(),
             },
             ui: config::UiConfig::default(),
+            autosave: config::AutosaveConfig::default(),
         }
     }
 
@@ -2627,6 +2860,277 @@ mod tests {
         state.confirm = Some(Confirm::Quit);
         handle_paste(&mut doc, &state, "pegado");
         assert_eq!(doc.text(), "hola");
+    }
+
+    // --- Barra de menu (F10) -------------------------------------------------
+
+    /// Como `render_to_string`, pero dejando que el test prepare el `AppState`
+    /// (menu abierto, modo de la barra, zen...). Pantalla de 80x24.
+    fn render_with(setup: impl FnOnce(&mut AppState)) -> Vec<String> {
+        use keybinding::StandardKeymap;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let doc = doc_with("hola mundo");
+        let km = StandardKeymap;
+        let theme = Theme::frappe();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut state = AppState::new(false);
+        setup(&mut state);
+        terminal
+            .draw(|f| draw(f, &doc, &km, &theme, 2, &mut state, None))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let area = *buf.area();
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn f10_abre_el_menu_y_se_dibuja_sobre_el_editor() {
+        // F10 resuelve a OpenMenu y el dispatch abre el menu.
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc_with("hola"));
+        let f10 = KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE);
+        let Resolve::Action(action) = keys.keymap.resolve(ws.active().mode, &[f10]) else {
+            panic!("F10 deberia resolver a una accion");
+        };
+        dispatch_action(action, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(state.menu.is_some(), "F10 deberia abrir el menu");
+
+        // Dibujado: la barra en la fila de arriba con las secciones del catalogo
+        // (locale En por default en tests) y la ayuda de teclas; debajo, el
+        // desplegable de la primera seccion con cada comando y su atajo real.
+        let rows = render_with(|st| st.menu = Some(Menu::new(&keybinding::StandardKeymap)));
+        for title in ["File", "Edit", "Format", "View", "Navigation", "Mode"] {
+            assert!(
+                rows[0].contains(title),
+                "falta {title} en la barra: {}",
+                rows[0]
+            );
+        }
+        assert!(rows[0].contains("Enter · Esc"), "falta la ayuda de teclas");
+        assert!(rows[1].contains('╭'), "el desplegable cuelga bajo la barra");
+        let save = rows
+            .iter()
+            .find(|r| r.contains("> Save"))
+            .expect("el primer item (Save) va resaltado");
+        assert!(save.contains("^S"), "cada item muestra su atajo: {save}");
+        assert!(
+            rows.iter().any(|r| r.contains("Export HTML")),
+            "faltan items de la seccion"
+        );
+    }
+
+    #[test]
+    fn el_menu_ejecuta_el_comando_por_el_mismo_camino_que_el_keymap() {
+        // Navegar a View > Zen y aceptar: el Action elegido, despachado como
+        // cualquier otro, togglea zen.
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc_with("hola"));
+        let mut menu = Menu::new(keys.keymap.as_ref());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for _ in 0..3 {
+            menu.handle_key(key(KeyCode::Right)); // File -> Edit -> Format -> View
+        }
+        menu.handle_key(key(KeyCode::Down)); // Theme… -> Zen
+        let MenuOutcome::Accept(action) = menu.handle_key(key(KeyCode::Enter)) else {
+            panic!("Enter deberia aceptar");
+        };
+        assert_eq!(action, Action::ToggleZen);
+        assert!(!dispatch_and_settle(action, &mut ws, &mut keys, &mut state));
+        assert!(state.zen);
+    }
+
+    #[test]
+    fn menubar_on_demand_no_ocupa_fila_y_always_si() {
+        // Default (on-demand): la fila 0 es el margen superior del editor.
+        let rows = render_with(|_| {});
+        assert!(!rows[0].contains("File"), "on-demand: sin barra fija");
+        assert!(rows[1].contains("hola mundo"));
+        assert!(
+            rows.iter().any(|r| r.contains("F10") && r.contains("Menu")),
+            "la toolbar anuncia F10"
+        );
+
+        // Always: la barra ocupa la fila 0 y empuja el editor una fila.
+        let rows = render_with(|st| st.menubar = MenuBar::Always);
+        assert!(rows[0].contains("File") && rows[0].contains("Mode"));
+        assert!(rows[2].contains("hola mundo"), "el editor baja una fila");
+        assert!(
+            !rows.iter().any(|r| r.contains('╭')),
+            "barra fija cerrada: sin desplegable"
+        );
+
+        // En zen la barra fija se suprime (el chrome se oculta entero).
+        let rows = render_with(|st| {
+            st.menubar = MenuBar::Always;
+            st.zen = true;
+        });
+        assert!(!rows[0].contains("File"), "en zen no hay barra fija");
+    }
+
+    #[test]
+    fn menubar_off_desactiva_f10_y_saca_el_hint() {
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc_with("hola"));
+        state.menubar = MenuBar::Off;
+        dispatch_action(Action::OpenMenu, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(state.menu.is_none(), "con menubar off, F10 no abre nada");
+
+        let rows = render_with(|st| st.menubar = MenuBar::Off);
+        assert!(
+            !rows.iter().any(|r| r.contains("F10")),
+            "la toolbar no anuncia una tecla que no hace nada"
+        );
+        assert!(rows.iter().any(|r| r.contains("Save")), "el resto sigue");
+    }
+
+    #[test]
+    fn paste_con_el_menu_abierto_se_ignora() {
+        let mut doc = doc_with("hola");
+        let mut state = AppState::new(false);
+        state.menu = Some(Menu::new(&keybinding::StandardKeymap));
+        handle_paste(&mut doc, &state, "pegado");
+        assert_eq!(doc.text(), "hola");
+    }
+
+    // --- Autosave ------------------------------------------------------------
+
+    #[test]
+    fn wait_timeout_bloquea_sin_autosave_y_cuenta_la_inactividad_con_el() {
+        let s = Duration::from_secs;
+        // Sin autosave: bloquear hasta la proxima tecla, haya lo que haya.
+        assert_eq!(wait_timeout(None, true, true, s(0)), None);
+        // Con algo por guardar: lo que falta de inactividad (nunca negativo).
+        assert_eq!(wait_timeout(Some(s(5)), true, false, s(2)), Some(s(3)));
+        assert_eq!(wait_timeout(Some(s(5)), true, true, s(9)), Some(s(0)));
+        // Nada por guardar pero con el indicador en pantalla: el tick de refresco.
+        assert_eq!(
+            wait_timeout(Some(s(5)), false, true, s(0)),
+            Some(SAVED_INDICATOR_TICK)
+        );
+        // Nada por guardar ni que refrescar: bloquear.
+        assert_eq!(wait_timeout(Some(s(5)), false, false, s(0)), None);
+    }
+
+    #[test]
+    fn quit_con_autosave_vuelca_lo_pendiente_y_sale_sin_preguntar() {
+        let dir = std::env::temp_dir().join(format!("typebar-test-autoq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nota.md");
+        let mut doc = doc_with("texto tipeado");
+        doc.path = path.clone();
+        doc.dirty = true;
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc);
+        state.autosave = Some(Duration::from_secs(5));
+
+        let salir = dispatch_action(Action::Quit, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(salir, "lo dirty se autoguardo: no hay nada que preguntar");
+        assert!(state.confirm.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "texto tipeado");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_con_autosave_igual_pregunta_por_un_buffer_sin_archivo() {
+        // Un untitled con texto no lo cubre el autosave (nunca crea archivos):
+        // salir sigue preguntando, y el archivo no aparece en disco.
+        let mut doc = Document::empty("typebar-test-untitled-sin-archivo.md");
+        doc.insert_char('x');
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc);
+        state.autosave = Some(Duration::from_secs(5));
+
+        let salir = dispatch_action(Action::Quit, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(!salir);
+        assert!(matches!(state.confirm, Some(Confirm::Quit)));
+        assert!(!ws.active().path.exists());
+    }
+
+    #[test]
+    fn quit_sin_autosave_no_escribe_nada_por_su_cuenta() {
+        // Con el autosave apagado (default) el comportamiento es el de siempre:
+        // pregunta y no toca el disco.
+        let dir = std::env::temp_dir().join(format!("typebar-test-noauto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nota.md");
+        let mut doc = doc_with("texto tipeado");
+        doc.path = path.clone();
+        doc.dirty = true;
+        let (mut ws, mut keys, mut state) = dispatch_fixture(doc);
+
+        let salir = dispatch_action(Action::Quit, &mut ws, &mut keys, &mut state).unwrap();
+        assert!(!salir);
+        assert!(matches!(state.confirm, Some(Confirm::Quit)));
+        assert!(
+            !path.exists(),
+            "sin autosave no se escribe sin que lo pidan"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_bar_muestra_cuando_se_guardo_solo_si_se_lo_pasan() {
+        use keybinding::StandardKeymap;
+        let doc = doc_with("uno dos");
+        let km = StandardKeymap;
+        let con = line_to_string(&status_bar(&doc, &km, &[], Some("saved 3 min ago")));
+        assert!(
+            con.contains("saved 3 min ago · 2 words"),
+            "el indicador va antes del conteo: {con}"
+        );
+        let sin = line_to_string(&status_bar(&doc, &km, &[], None));
+        assert!(
+            !sin.contains("saved"),
+            "sin autosave no hay indicador: {sin}"
+        );
+    }
+
+    #[test]
+    fn draw_con_autosave_muestra_el_ultimo_guardado_en_la_status() {
+        use keybinding::StandardKeymap;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let dir = std::env::temp_dir().join(format!("typebar-test-ind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = doc_with("hola");
+        doc.path = dir.join("n.md");
+        doc.save().unwrap();
+
+        let screen = |autosave: Option<Duration>| {
+            // Ancha a proposito: el path del temp dir es largo y el indicador va
+            // a la derecha de la status bar.
+            let mut terminal = Terminal::new(TestBackend::new(300, 12)).unwrap();
+            let mut state = AppState::new(false);
+            state.autosave = autosave;
+            terminal
+                .draw(|f| {
+                    draw(
+                        f,
+                        &doc,
+                        &StandardKeymap,
+                        &Theme::frappe(),
+                        2,
+                        &mut state,
+                        None,
+                    )
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let area = *buf.area();
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .map(|pos| buf[pos].symbol().to_string())
+                .collect::<String>()
+        };
+        assert!(screen(Some(Duration::from_secs(5))).contains("saved just now"));
+        assert!(
+            !screen(None).contains("saved just now"),
+            "con el autosave apagado la status bar queda como siempre"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Bench de frames (ignorado por default). Renderiza N frames de `draw` sobre un

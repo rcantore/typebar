@@ -32,6 +32,66 @@ pub struct Config {
     /// Seccion `[ui]`. Opcional: si falta, se usan los defaults de `UiConfig`.
     #[serde(default)]
     pub ui: UiConfig,
+    /// Seccion `[autosave]`. Opcional: si falta, el autosave queda apagado.
+    #[serde(default)]
+    pub autosave: AutosaveConfig,
+}
+
+/// Seccion `[autosave]` del config: guardado automatico de los buffers.
+///
+/// Estrategia: por INACTIVIDAD. Cuando pasan `delay` segundos sin tocar una
+/// tecla, se guardan los buffers con cambios que ya existen en disco. Escribir
+/// de corrido no dispara guardados a mitad de frase; la pausa natural al pensar
+/// si. Los buffers sin archivo todavia (untitled, o un path nuevo sin guardar)
+/// NO se autoguardan: el autosave nunca crea un archivo que no pediste.
+#[derive(Debug, Deserialize)]
+pub struct AutosaveConfig {
+    /// Activa el autosave. Default `false` (opt-in): sin esto typebar solo
+    /// escribe a disco cuando el usuario guarda.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Segundos de inactividad antes de guardar. Default `5`; `0` se trata como
+    /// `1` (ver `resolved_delay`).
+    #[serde(default = "default_autosave_delay")]
+    pub delay: u64,
+}
+
+/// Default del campo `delay` de `[autosave]`: 5 segundos de inactividad.
+fn default_autosave_delay() -> u64 {
+    5
+}
+
+impl Default for AutosaveConfig {
+    fn default() -> Self {
+        AutosaveConfig {
+            enabled: false,
+            delay: default_autosave_delay(),
+        }
+    }
+}
+
+impl AutosaveConfig {
+    /// La espera de inactividad efectiva: `None` si el autosave esta apagado, o
+    /// `Some(delay)` con un piso de 1 segundo (un `delay = 0` guardaria en cada
+    /// vuelta del loop).
+    pub fn resolved_delay(&self) -> Option<std::time::Duration> {
+        self.enabled
+            .then(|| std::time::Duration::from_secs(self.delay.max(1)))
+    }
+}
+
+/// Cuando se muestra la barra de menu (`[ui] menubar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuBar {
+    /// Oculta hasta que se la invoca con `F10` (default): una barra fija come
+    /// una fila y contradice el chrome minimal.
+    #[default]
+    OnDemand,
+    /// Siempre visible arriba (salvo en zen y whitepaper, donde se suprime
+    /// aunque siga invocable con `F10`).
+    Always,
+    /// Desactivada: `F10` no hace nada y la toolbar no la anuncia.
+    Off,
 }
 
 /// Seccion `[keybindings]` del config.
@@ -88,6 +148,11 @@ pub struct UiConfig {
     /// de tabs (y abre la puerta a mas interaccion con mouse a futuro).
     #[serde(default)]
     pub mouse: bool,
+    /// Barra de menu navegable (`F10`): `"on-demand"` (default), `"always"` u
+    /// `"off"`. Se guarda crudo; `resolved_menubar()` lo traduce y cae al default
+    /// ante un valor desconocido, para que un typo no rompa el arranque.
+    #[serde(default)]
+    pub menubar: Option<String>,
 }
 
 /// Default del campo `wysiwyg_level`: Nivel 2 (markers inline ocultos fuera
@@ -103,6 +168,16 @@ impl UiConfig {
         match self.wysiwyg_level {
             1 => 1,
             _ => 2,
+        }
+    }
+
+    /// Modo de la barra de menu. Sin clave, o con un valor desconocido, queda
+    /// `on-demand` (el default).
+    pub fn resolved_menubar(&self) -> MenuBar {
+        match self.menubar.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("always") => MenuBar::Always,
+            Some(v) if v.eq_ignore_ascii_case("off") => MenuBar::Off,
+            _ => MenuBar::OnDemand,
         }
     }
 }
@@ -121,6 +196,7 @@ impl Default for UiConfig {
             locale: None,
             wysiwyg_level: default_wysiwyg_level(),
             mouse: false,
+            menubar: None,
         }
     }
 }
@@ -600,6 +676,47 @@ mod tests {
         "#;
         let config = parse_config(raw, "<test>");
         assert_eq!(config.ui.resolved_wysiwyg_level(), 2);
+    }
+
+    #[test]
+    fn menubar_default_es_on_demand_y_parsea_los_tres_modos() {
+        assert_eq!(
+            parse_config("", "<test>").ui.resolved_menubar(),
+            MenuBar::OnDemand
+        );
+        let modo = |v: &str| {
+            parse_config(&format!("[ui]\nmenubar = \"{v}\"\n"), "<test>")
+                .ui
+                .resolved_menubar()
+        };
+        assert_eq!(modo("on-demand"), MenuBar::OnDemand);
+        assert_eq!(modo("always"), MenuBar::Always);
+        assert_eq!(modo("off"), MenuBar::Off);
+        // Un valor desconocido no rompe: cae al default.
+        assert_eq!(modo("loquesea"), MenuBar::OnDemand);
+    }
+
+    #[test]
+    fn autosave_apagado_por_default() {
+        // Sin `[autosave]`, o con la seccion pero sin `enabled`, no se autoguarda.
+        assert_eq!(parse_config("", "<test>").autosave.resolved_delay(), None);
+        let solo_delay = parse_config("[autosave]\ndelay = 3\n", "<test>");
+        assert_eq!(solo_delay.autosave.resolved_delay(), None);
+    }
+
+    #[test]
+    fn autosave_activado_usa_el_delay_con_piso_de_un_segundo() {
+        use std::time::Duration;
+        let on = parse_config("[autosave]\nenabled = true\n", "<test>");
+        assert_eq!(on.autosave.resolved_delay(), Some(Duration::from_secs(5)));
+        let custom = parse_config("[autosave]\nenabled = true\ndelay = 30\n", "<test>");
+        assert_eq!(
+            custom.autosave.resolved_delay(),
+            Some(Duration::from_secs(30))
+        );
+        // `delay = 0` guardaria en cada vuelta del loop: piso de 1 segundo.
+        let cero = parse_config("[autosave]\nenabled = true\ndelay = 0\n", "<test>");
+        assert_eq!(cero.autosave.resolved_delay(), Some(Duration::from_secs(1)));
     }
 
     #[test]
