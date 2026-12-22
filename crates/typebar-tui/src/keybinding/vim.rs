@@ -180,7 +180,6 @@ impl Keymap for VimKeymap {
             // submenus y Quit. El resto (nuevo, ir a archivo, undo, pegar) se
             // descubre por la paleta (`^A`) y por las teclas vim de siempre.
             Mode::Normal => vec![
-                Hint::new(Action::OpenMenu, "F10", t(Key::HintMenu)),
                 Hint::new(Action::EnterInsert, "i", t(Key::HintInsert)),
                 Hint::new(Action::EnterVisual, "v", t(Key::HintVisual)),
                 Hint::new(Action::Save, "^S", t(Key::HintSave)),

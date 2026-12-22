@@ -152,7 +152,6 @@ impl Keymap for WordstarKeymap {
         // a archivo, undo, copiar/pegar, reemplazar) se descubre por la paleta
         // (`^A`) y sus chords. Antes la barra se desbordaba y cortaba el Quit.
         vec![
-            Hint::new(Action::OpenMenu, "F10", t(Key::HintMenu)),
             Hint::new(Action::Save, "^K S", t(Key::HintSave)),
             Hint::new(Action::OpenPalette, "^A", t(Key::HintPalette)),
             Hint::new(Action::Search, "^Q F", t(Key::HintSearch)),

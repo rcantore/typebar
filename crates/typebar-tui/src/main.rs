@@ -1371,13 +1371,7 @@ fn draw(
     // oculta (hints_area = None).
     if let Some(hints_area) = hints_area {
         frame.render_widget(
-            hints_bar(
-                keymap,
-                doc.mode,
-                &state.pending,
-                theme,
-                state.menubar != MenuBar::Off,
-            ),
+            hints_bar(keymap, doc.mode, &state.pending, theme),
             hints_area,
         );
     }
@@ -1413,10 +1407,30 @@ fn draw(
                 .autosave
                 .and(doc.last_saved())
                 .map(|at| i18n::saved_ago(at.elapsed().as_secs()));
-            frame.render_widget(
-                status_bar(doc, keymap, &state.pending, saved.as_deref()),
-                status_area,
-            );
+            let status = status_bar(doc, keymap, &state.pending, saved.as_deref());
+            let status_width = status.width() as u16;
+            frame.render_widget(status, status_area);
+            // Boton del menu, en la esquina inferior derecha (donde Norton
+            // Commander tiene su F10). Vive aca y no en la toolbar porque esa fila
+            // ya esta llena y esta tiene todo el lado derecho libre. Solo se
+            // dibuja si entra sin pisar la status (que tiene prioridad) y si F10
+            // realmente abre el menu: no con `menubar = "off"` ni si el usuario
+            // rebindeo la tecla a otra cosa.
+            let f10 = KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE);
+            let opens_menu = state.menubar != MenuBar::Off
+                && keymap.resolve(doc.mode, &[f10]) == Resolve::Action(Action::OpenMenu);
+            let button = menu_button(theme);
+            let button_width = button.width() as u16;
+            // 1 de margen derecho (espeja el margen izquierdo de la fila) y al
+            // menos 2 de aire contra la status.
+            if opens_menu && status_width + 2 + button_width < status_area.width {
+                let area = Rect {
+                    x: status_area.right() - 1 - button_width,
+                    width: button_width,
+                    ..status_area
+                };
+                frame.render_widget(button, area);
+            }
         }
     }
 
@@ -1473,15 +1487,11 @@ fn draw(
 /// por el prefijo (ej `^P ▸`). Si no, muestra los atajos top-level del modo. Los
 /// keybindings remapeados ya vienen reflejados en `keymap.hints`. Si no entran
 /// todos, ratatui los trunca al ancho.
-///
-/// `menu_enabled` en `false` (`[ui] menubar = "off"`) saca el hint de `F10`: la
-/// barra no anuncia una tecla que no hace nada.
 fn hints_bar(
     keymap: &dyn Keymap,
     mode: Mode,
     pending: &[KeyEvent],
     theme: &Theme,
-    menu_enabled: bool,
 ) -> Line<'static> {
     // El boton entero comparte el fondo; la tecla ademas lleva acento y negrita.
     let button = Style::default().bg(theme.toolbar_button_bg);
@@ -1494,10 +1504,7 @@ fn hints_bar(
         keymap.chord_hints(mode, pending)
     };
     let in_chord = !chord.is_empty();
-    let mut hints = if in_chord { chord } else { keymap.hints(mode) };
-    if !menu_enabled {
-        hints.retain(|h| h.action != Some(Action::OpenMenu));
-    }
+    let hints = if in_chord { chord } else { keymap.hints(mode) };
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     // En un chord, anteponer el prefijo (ej `^P ▸`) como contexto.
@@ -1520,6 +1527,19 @@ fn hints_bar(
         spans.push(Span::styled(format!(" {} ", hint.label), button));
     }
     Line::from(spans)
+}
+
+/// Boton `F10 Menu` de la esquina inferior derecha: mismo lenguaje visual que
+/// los botones de la toolbar (fondo propio, tecla en acento y negrita), para que
+/// se lea como una accion y no como un dato de estado.
+fn menu_button(theme: &Theme) -> Line<'static> {
+    let button = Style::default().bg(theme.toolbar_button_bg);
+    let key_style = button.fg(theme.heading_2).add_modifier(Modifier::BOLD);
+    Line::from(vec![
+        Span::styled(" ", button),
+        Span::styled("F10", key_style),
+        Span::styled(format!(" {} ", i18n::t(i18n::Key::HintMenu)), button),
+    ])
 }
 
 /// Construye la barra de estado: preset, modo (solo si es modal), path, dirty,
@@ -2947,9 +2967,13 @@ mod tests {
         let rows = render_with(|_| {});
         assert!(!rows[0].contains("File"), "on-demand: sin barra fija");
         assert!(rows[1].contains("hola mundo"));
+        // El boton del menu va en la esquina inferior derecha (fila del status),
+        // con 1 de margen; la toolbar queda como siempre, sin F10.
+        let status = rows.last().unwrap();
+        assert!(status.ends_with("F10 Menu  "), "falta el boton: {status:?}");
         assert!(
-            rows.iter().any(|r| r.contains("F10") && r.contains("Menu")),
-            "la toolbar anuncia F10"
+            rows[..rows.len() - 1].iter().all(|r| !r.contains("F10")),
+            "F10 no va en la toolbar"
         );
 
         // Always: la barra ocupa la fila 0 y empuja el editor una fila.
@@ -2979,9 +3003,42 @@ mod tests {
         let rows = render_with(|st| st.menubar = MenuBar::Off);
         assert!(
             !rows.iter().any(|r| r.contains("F10")),
-            "la toolbar no anuncia una tecla que no hace nada"
+            "no se anuncia una tecla que no hace nada"
         );
         assert!(rows.iter().any(|r| r.contains("Save")), "el resto sigue");
+    }
+
+    #[test]
+    fn el_boton_del_menu_cede_ante_la_status_si_no_entra() {
+        use keybinding::StandardKeymap;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // 40 columnas: la status (preset, path, palabras, linea:col) ocupa casi
+        // todo; el boton no se dibuja antes que pisarla o cortarla.
+        let doc = doc_with("hola mundo");
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let mut state = AppState::new(false);
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    &doc,
+                    &StandardKeymap,
+                    &Theme::frappe(),
+                    2,
+                    &mut state,
+                    None,
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let last: String = (0..40).map(|x| buf[(x, 9)].symbol()).collect();
+        assert!(
+            last.contains("2 words · 1:1"),
+            "la status va entera: {last:?}"
+        );
+        assert!(!last.contains("F10"), "sin lugar, el boton no se dibuja");
     }
 
     #[test]

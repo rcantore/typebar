@@ -128,9 +128,6 @@ impl Keymap for StandardKeymap {
         // Formato (`^P`). Nota de ancho: son 7 botones (~89 columnas); en terminales
         // mas angostas que eso el ultimo (Salir) se recorta.
         vec![
-            // Primero el menu: es la superficie de descubrimiento que no exige
-            // vocabulario previo, la puerta de entrada para quien recien llega.
-            Hint::new(Action::OpenMenu, "F10", t(Key::HintMenu)),
             Hint::new(Action::Save, "^S", t(Key::HintSave)),
             Hint::new(Action::OpenPalette, "^A", t(Key::HintPalette)),
             Hint::new(Action::OpenSwitcher, "^E", t(Key::HintSwitcher)),
