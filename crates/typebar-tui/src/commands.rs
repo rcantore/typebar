@@ -69,6 +69,7 @@ pub(crate) const CATALOG: &[(Key, &[(Action, Key)])] = &[
             (Action::DocEnd, Key::HintDocEnd),
             (Action::PageUp, Key::HintPageUp),
             (Action::PageDown, Key::HintPageDown),
+            (Action::FollowLink, Key::HintFollowLink),
         ],
     ),
     (

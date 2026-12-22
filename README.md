@@ -66,6 +66,13 @@ and your text rendered as you type.
   after a few idle seconds and on quit, and the status bar shows when the file
   was last saved. Files that don't exist on disk yet are never created behind
   your back.
+- **Follow links**: `Ctrl-L` (in every preset; also in the palette and the menu)
+  follows the link under the cursor. A link to a text file opens it as a buffer,
+  resolved relative to the current document; `http`, `https` and `mailto` URLs
+  and non-text files (images, PDFs) go to the system opener — no other URL
+  scheme is ever launched. `[[wikilinks]]` (also `[[note|alias]]` and
+  `[[note#section]]`) resolve by file name across the project, and following one
+  that doesn't exist yet starts that note next to the current file.
 - **Live word count** in the status bar (Unicode word boundaries), with a
   selected-words count while text is selected.
 - **Zen / focus mode**: hide all chrome (border, toolbar, status bar) to write
@@ -244,7 +251,7 @@ Bindable actions include `cursor-{left,right,up,down}`, `line-{start,end}`,
 `insert-after`, `open-line-below`, `select-{left,right,up,down}`,
 `delete-selection`, `delete-char`, `backspace`, `insert-newline`,
 `toggle-{bold,italic,code}`, `undo`, `redo`, `yank`, `paste`, `search`,
-`replace`, `save`, `save-and-quit`, `quit`, and `open-menu`. Keys can be named
+`replace`, `save`, `save-and-quit`, `quit`, `open-menu`, and `follow-link`. Keys can be named
 `f1`…`f12` besides the usual `ctrl-s`, `shift-right`, etc.
 
 ## Development
