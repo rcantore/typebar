@@ -275,7 +275,13 @@ mod tests {
         let existe = plan_at(doc, "![alt](img/foto.png)", "alt");
         assert_eq!(
             existe,
-            FollowPlan::OpenExternal(dir.join("img/foto.png").to_string_lossy().into_owned())
+            // `join` por componente: en Windows el separador es otro.
+            FollowPlan::OpenExternal(
+                dir.join("img")
+                    .join("foto.png")
+                    .to_string_lossy()
+                    .into_owned()
+            )
         );
         let falta = plan_at(doc, "[x](img/no-esta.pdf)", "x");
         assert_eq!(falta, FollowPlan::Missing(dir.join("img/no-esta.pdf")));
