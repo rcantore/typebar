@@ -9,7 +9,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use super::{
-    Action, Hint, Keymap, Resolve, format_hints, has_ctrl, resolve_format_second,
+    Action, Hint, Keymap, Resolve, format_hints, has_ctrl, menu_key_command, resolve_format_second,
     resolve_view_second, view_hints, workspace_ctrl_command,
 };
 use typebar_core::document::Mode;
@@ -22,6 +22,10 @@ impl WordstarKeymap {
     fn resolve_single(&self, key: KeyEvent) -> Resolve {
         // Shift+flecha extiende la seleccion (las flechas sin shift colapsan).
         if let Some(action) = super::standard::shift_arrow_select(key) {
+            return Resolve::Action(action);
+        }
+        // F10: barra de menu (uniforme en los tres presets).
+        if let Some(action) = menu_key_command(key) {
             return Resolve::Action(action);
         }
         if has_ctrl(key) {

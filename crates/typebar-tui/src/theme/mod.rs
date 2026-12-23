@@ -48,6 +48,10 @@ pub struct Theme {
     /// sin un fondo propio, sus colores quedarian sobre el fondo oscuro del
     /// terminal. Lo pinta el post-pass `apply_theme_fill` en `main`.
     pub background: Option<Color>,
+    /// Color del texto de un link que funciona (ver `crate::linkstyle`): el azul
+    /// de la paleta. En el theme de papel (monocromo) es la misma tinta que el
+    /// texto, y el render lo distingue con subrayado en vez de color.
+    pub link: Color,
     /// Color del texto del cuerpo (lo que no es heading/code/marker). `None` en
     /// los oscuros: el texto usa el foreground default del terminal (claro). Los
     /// claros lo setean (texto oscuro) para que se lea sobre su `background`.
@@ -70,6 +74,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x8c, 0x73, 0x4a),   // yellow apagado (match)
             search_current_bg: Color::Rgb(0xe5, 0xc8, 0x90), // yellow vivo (actual)
             toolbar_button_bg: Color::Rgb(0x51, 0x57, 0x6d), // surface1 (boton)
+            link: Color::Rgb(0x8c, 0xaa, 0xee),              // blue
             background: None, // oscuro: deja pasar el fondo del terminal
             text: None,       // oscuro: usa el fg del terminal
         }
@@ -89,6 +94,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x9a, 0x7e, 0x4e),   // yellow apagado (match)
             search_current_bg: Color::Rgb(0xf9, 0xe2, 0xaf), // yellow vivo (actual)
             toolbar_button_bg: Color::Rgb(0x45, 0x47, 0x5a), // surface1 (boton)
+            link: Color::Rgb(0x89, 0xb4, 0xfa),              // blue
             background: None, // oscuro: deja pasar el fondo del terminal
             text: None,       // oscuro: usa el fg del terminal
         }
@@ -114,6 +120,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0xdf, 0x8e, 0x1d),   // yellow (match)
             search_current_bg: Color::Rgb(0xfe, 0x64, 0x0b), // peach (actual, mas vivo)
             toolbar_button_bg: Color::Rgb(0xbc, 0xc0, 0xcc), // surface1 (boton)
+            link: Color::Rgb(0x1e, 0x66, 0xf5),              // blue
             background: Some(Color::Rgb(0xdc, 0xe0, 0xe8)), // crust (off-white suave, menos blanco que base)
             text: Some(Color::Rgb(0x4c, 0x4f, 0x69)),       // text (oscuro, legible sobre el fondo)
         }
@@ -139,6 +146,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0xdf, 0x8e, 0x1d), // yellow (la busqueda si destaca)
             search_current_bg: Color::Rgb(0xfe, 0x64, 0x0b), // peach
             toolbar_button_bg: Color::Rgb(0xbc, 0xc0, 0xcc), // (el chrome esta oculto en papel)
+            link: ink,      // monocromo: misma tinta, el render lo subraya
             background: Some(sheet),
             text: Some(ink),
         }
@@ -162,6 +170,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x72, 0x6c, 0x3f),   // yellow apagado (match)
             search_current_bg: Color::Rgb(0xf1, 0xfa, 0x8c), // yellow vivo (actual)
             toolbar_button_bg: Color::Rgb(0x44, 0x47, 0x5a), // current line (surface)
+            link: Color::Rgb(0x8b, 0xe9, 0xfd),              // cyan (Dracula no tiene azul)
             background: Some(Color::Rgb(0x28, 0x2a, 0x36)),  // bg
             text: Some(Color::Rgb(0xf8, 0xf8, 0xf2)),        // foreground
         }
@@ -180,6 +189,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x6b, 0x5a, 0x34),   // yellow apagado
             search_current_bg: Color::Rgb(0xe0, 0xaf, 0x68), // yellow vivo
             toolbar_button_bg: Color::Rgb(0x29, 0x2e, 0x42), // surface
+            link: Color::Rgb(0x7a, 0xa2, 0xf7),              // blue
             background: Some(Color::Rgb(0x1a, 0x1b, 0x26)),  // bg
             text: Some(Color::Rgb(0xc0, 0xca, 0xf5)),        // fg
         }
@@ -198,6 +208,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x7d, 0x6f, 0x4a), // yellow apagado
             search_current_bg: Color::Rgb(0xeb, 0xcb, 0x8b), // aurora yellow (nord13)
             toolbar_button_bg: Color::Rgb(0x43, 0x4c, 0x5e), // polar night (nord2)
+            link: Color::Rgb(0x81, 0xa1, 0xc1),      // frost (nord9)
             background: Some(Color::Rgb(0x2e, 0x34, 0x40)), // polar night (nord0)
             text: Some(Color::Rgb(0xd8, 0xde, 0xe9)), // snow storm (nord4)
         }
@@ -216,6 +227,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x7c, 0x6f, 0x1a),   // yellow apagado
             search_current_bg: Color::Rgb(0xfa, 0xbd, 0x2f), // yellow vivo
             toolbar_button_bg: Color::Rgb(0x50, 0x49, 0x45), // bg2
+            link: Color::Rgb(0x83, 0xa5, 0x98),              // blue
             background: Some(Color::Rgb(0x28, 0x28, 0x28)),  // bg0
             text: Some(Color::Rgb(0xeb, 0xdb, 0xb2)),        // fg
         }
@@ -234,6 +246,7 @@ impl Theme {
             search_match_bg: Color::Rgb(0x7a, 0x5f, 0x1a),   // yellow apagado
             search_current_bg: Color::Rgb(0xb5, 0x89, 0x00), // yellow vivo
             toolbar_button_bg: Color::Rgb(0x07, 0x36, 0x42), // base02
+            link: Color::Rgb(0x26, 0x8b, 0xd2),              // blue
             background: Some(Color::Rgb(0x00, 0x2b, 0x36)),  // base03
             text: Some(Color::Rgb(0x83, 0x94, 0x96)),        // base0
         }
