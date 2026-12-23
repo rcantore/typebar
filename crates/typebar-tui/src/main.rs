@@ -16,6 +16,7 @@ mod commands;
 mod config;
 mod follow;
 mod keybinding;
+mod linkstyle;
 mod menu;
 mod overlay;
 mod palette;
@@ -501,6 +502,9 @@ struct AppState {
     /// Arbol de parseo del ultimo frame: `draw` lo reusa mientras el texto no
     /// cambie (ver `render::ParseCache`), que es el caso de casi todas las teclas.
     parse_cache: render::ParseCache,
+    /// Que links del documento en pantalla funcionan (para pintarlos). Ver
+    /// `linkstyle`.
+    link_cache: linkstyle::LinkCache,
 }
 
 impl AppState {
@@ -529,6 +533,7 @@ impl AppState {
             menubar: MenuBar::default(),
             autosave: None,
             parse_cache: render::ParseCache::default(),
+            link_cache: linkstyle::LinkCache::default(),
         }
     }
 
@@ -1392,6 +1397,8 @@ fn draw(
         code_lines,
     } = render::render_frame_cached(
         &mut state.parse_cache,
+        &mut state.link_cache,
+        &doc.path,
         &text,
         doc.selection_byte_range(),
         &matches,

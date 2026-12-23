@@ -73,6 +73,9 @@ and your text rendered as you type.
   other URL scheme, no directories, no scripts or other file types. `[[wikilinks]]` (also `[[note|alias]]` and
   `[[note#section]]`) resolve by file name across the project, and following one
   that doesn't exist yet starts that note next to the current file.
+  Links that work are drawn in the theme's link color (underlined in the
+  monochrome paper theme); a link to a note that doesn't exist yet is dimmed,
+  and a broken one is left as plain text.
 - **Live word count** in the status bar (Unicode word boundaries), with a
   selected-words count while text is selected.
 - **Zen / focus mode**: hide all chrome (border, toolbar, status bar) to write

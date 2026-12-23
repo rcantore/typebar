@@ -21,12 +21,16 @@
 //! `Vec<bool>` de no-wrap que `render()` devuelve junto a las `Line`s (marca
 //! las filas que se emiten como grilla de tabla, que no deben envolverse).
 
+use std::path::Path;
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use tree_sitter::Node;
 use tree_sitter_md::{MarkdownParser, MarkdownTree};
+use typebar_core::links::{LinkCollector, LinkSpan};
 use unicode_width::UnicodeWidthStr;
 
+use crate::linkstyle::{LinkCache, LinkKind};
 use crate::theme::Theme;
 
 /// Margen a la derecha (en celdas) que se agrega al ancho del contenido al
@@ -75,6 +79,20 @@ struct StyleSpan {
     depth: usize,
 }
 
+/// Lo que `collect_styles` junta en su pasada por el arbol.
+struct Collected {
+    /// Tramos estilizados.
+    spans: Vec<StyleSpan>,
+    /// Bytes que se omiten en Nivel 2 en lineas inactivas.
+    hide_byte: Vec<bool>,
+    /// Bytes que se muestran como otro caracter en Nivel 2.
+    replace_byte: Vec<Option<char>>,
+    /// Ancho de "caja" por linea para los bloques de codigo.
+    code_pad: Vec<usize>,
+    /// Los links del documento, todavia sin saber cuales funcionan.
+    links: Vec<LinkSpan>,
+}
+
 /// Recorre el arbol Markdown (block + inline) y junta:
 /// - los tramos estilizados (`StyleSpan`s),
 /// - `hide_byte`: bytes que se omiten en Nivel 2 en lineas inactivas.
@@ -87,17 +105,15 @@ struct StyleSpan {
 ///
 /// El render decide por linea si aplicar `hide_byte`/`replace_byte` (ver
 /// `render`). Los colores salen del `theme`.
-fn collect_styles(
-    tree: &MarkdownTree,
-    source: &str,
-    theme: &Theme,
-) -> (Vec<StyleSpan>, Vec<bool>, Vec<Option<char>>, Vec<usize>) {
+fn collect_styles(tree: &MarkdownTree, source: &str, theme: &Theme) -> Collected {
     let mut spans: Vec<StyleSpan> = Vec::new();
     let mut hide_byte: Vec<bool> = vec![false; source.len()];
     let mut replace_byte: Vec<Option<char>> = vec![None; source.len()];
     // Rangos (en bytes) de los bloques de codigo, para calcular el relleno de
     // "caja" por linea una vez terminado el DFS.
     let mut code_blocks: Vec<std::ops::Range<usize>> = Vec::new();
+    // Los links se juntan en esta misma pasada (ver `LinkCollector`).
+    let mut link_collector = LinkCollector::default();
     let mut cursor = tree.walk();
 
     // DFS iterativo. `stack` guarda los kinds de los ancestros para saber, por
@@ -112,6 +128,7 @@ fn collect_styles(
         let range = node.byte_range();
         let depth = stack.len();
         let parent = stack.last().copied();
+        link_collector.visit(&node, source);
 
         let style = match kind {
             // Headings: el texto (nodo `inline` hijo del heading) va bold+color.
@@ -374,7 +391,13 @@ fn collect_styles(
                 break;
             }
             if !block_cursor.goto_parent() {
-                return (spans, hide_byte, replace_byte, code_pad);
+                return Collected {
+                    spans,
+                    hide_byte,
+                    replace_byte,
+                    code_pad,
+                    links: link_collector.finish(source),
+                };
             }
         }
     }
@@ -696,6 +719,7 @@ pub fn render_frame(
     let tree = parse_document(source);
     render_tree(
         &tree,
+        None,
         source,
         selection,
         matches,
@@ -756,6 +780,8 @@ impl ParseCache {
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame_cached(
     cache: &mut ParseCache,
+    links: &mut LinkCache,
+    doc_path: &Path,
     source: &str,
     selection: Option<std::ops::Range<usize>>,
     matches: &[std::ops::Range<usize>],
@@ -767,6 +793,7 @@ pub fn render_frame_cached(
 ) -> RenderOutput {
     render_tree(
         cache.tree_for(source),
+        Some((links, doc_path)),
         source,
         selection,
         matches,
@@ -778,11 +805,27 @@ pub fn render_frame_cached(
     )
 }
 
+/// Estilo de un link segun su tipo (ver `crate::linkstyle`). El valido lleva
+/// el color de link del theme; el que apunta a una nota que todavia no existe,
+/// el mismo color atenuado. En un theme monocromo (papel: la tinta del link es
+/// la del texto) el color no distingue nada, asi que ahi se subraya.
+fn link_style(theme: &Theme, kind: LinkKind) -> Style {
+    let mut style = Style::default().fg(theme.link);
+    if theme.text == Some(theme.link) {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    match kind {
+        LinkKind::Valid => style,
+        LinkKind::New => style.add_modifier(Modifier::DIM),
+    }
+}
+
 /// Nucleo del render a partir de un arbol YA parseado: lo comparten
 /// `render_frame` (parsea siempre) y `render_frame_cached`.
 #[allow(clippy::too_many_arguments)]
 fn render_tree(
     tree: &MarkdownTree,
+    links: Option<(&mut LinkCache, &Path)>,
     source: &str,
     selection: Option<std::ops::Range<usize>>,
     matches: &[std::ops::Range<usize>],
@@ -792,7 +835,17 @@ fn render_tree(
     level: u8,
     code_box_width: usize,
 ) -> RenderOutput {
-    let (spans, hide_byte, replace_byte, code_pad) = collect_styles(tree, source, theme);
+    let Collected {
+        spans,
+        hide_byte,
+        replace_byte,
+        code_pad,
+        links: found_links,
+    } = collect_styles(tree, source, theme);
+    let links = match links {
+        Some((cache, doc_path)) => cache.paintable(found_links, doc_path),
+        None => Vec::new(),
+    };
     // Layout de grilla por linea para las tablas (None si la linea no es tabla).
     let table_lines = collect_tables(tree, source);
     let code_lines = code_flags_from_tree(tree, source);
@@ -805,6 +858,19 @@ fn render_tree(
     for span in ordered {
         for slot in &mut by_byte[span.start..span.end] {
             *slot = span.style;
+        }
+    }
+
+    // Links que funcionan: solo cambia el `fg` (un link dentro de un heading o
+    // de negrita conserva el peso). Va antes de la busqueda y la seleccion, que
+    // pisan el `bg` y no se enteran.
+    for (range, kind) in &links {
+        let style = link_style(theme, *kind);
+        let end = range.end.min(source.len());
+        if range.start < end {
+            for slot in &mut by_byte[range.start..end] {
+                *slot = slot.patch(style);
+            }
         }
     }
 
@@ -1293,6 +1359,8 @@ mod tests {
         for (active, selection) in [(0, None), (2, None), (5, Some(2..9)), (0, None)] {
             let cached = render_frame_cached(
                 &mut cache,
+                &mut LinkCache::default(),
+                Path::new("a.md"),
                 source,
                 selection.clone(),
                 &[],
@@ -1316,14 +1384,50 @@ mod tests {
         let mut cache = ParseCache::default();
         let antes = "un parrafo\n";
         let despues = "# ahora es un titulo\n";
-        render_frame_cached(&mut cache, antes, None, &[], None, &theme, Some(0), 2, 40);
-        let cached = render_frame_cached(&mut cache, despues, None, &[], None, &theme, None, 2, 40);
+        render_frame_cached(
+            &mut cache,
+            &mut LinkCache::default(),
+            Path::new("a.md"),
+            antes,
+            None,
+            &[],
+            None,
+            &theme,
+            Some(0),
+            2,
+            40,
+        );
+        let cached = render_frame_cached(
+            &mut cache,
+            &mut LinkCache::default(),
+            Path::new("a.md"),
+            despues,
+            None,
+            &[],
+            None,
+            &theme,
+            None,
+            2,
+            40,
+        );
         assert_eq!(cache.parses(), 2, "texto distinto: parseo nuevo");
         // Y el resultado es el del texto NUEVO, no el del arbol viejo.
         let fresh = render_frame(despues, None, &[], None, &theme, None, 2, 40);
         assert_eq!(cached.lines, fresh.lines);
         // Volver al texto anterior tambien reparsea: el cache es de una entrada.
-        render_frame_cached(&mut cache, antes, None, &[], None, &theme, Some(0), 2, 40);
+        render_frame_cached(
+            &mut cache,
+            &mut LinkCache::default(),
+            Path::new("a.md"),
+            antes,
+            None,
+            &[],
+            None,
+            &theme,
+            Some(0),
+            2,
+            40,
+        );
         assert_eq!(cache.parses(), 3);
     }
 
@@ -1621,6 +1725,103 @@ mod tests {
         let source = "cursor\nun [hola](https://x.com) link\n";
         let (lines, _no_wrap) = render(source, None, &[], None, &theme, Some(0), 2, 0);
         assert_eq!(line_text(&lines, 1), "un hola link");
+    }
+
+    /// Renderiza `source` como el documento `a.md` de un directorio temporal
+    /// que tiene `existe.md`, pasando por la cache de links (como `draw`).
+    /// Devuelve los spans de la linea 1 (la 0 es la activa) como (texto, estilo).
+    fn link_line(name: &str, source: &str, theme: &Theme) -> Vec<(String, Style)> {
+        let dir =
+            std::env::temp_dir().join(format!("typebar-render-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("existe.md"), "x").unwrap();
+        let out = render_frame_cached(
+            &mut ParseCache::default(),
+            &mut LinkCache::default(),
+            &dir.join("a.md"),
+            source,
+            None,
+            &[],
+            None,
+            theme,
+            Some(0),
+            2,
+            0,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        out.lines[1]
+            .spans
+            .iter()
+            .map(|span| (span.content.to_string(), span.style))
+            .collect()
+    }
+
+    /// Estilo del span cuyo texto es exactamente `text`.
+    fn style_of(spans: &[(String, Style)], text: &str) -> Style {
+        spans
+            .iter()
+            .find(|(content, _)| content == text)
+            .unwrap_or_else(|| panic!("sin span {text:?} en {spans:?}"))
+            .1
+    }
+
+    #[test]
+    fn un_link_que_funciona_va_con_el_color_de_link_y_uno_roto_no() {
+        let theme = test_theme();
+        let source = "cursor\nver [si](existe.md), [web](https://x.com) y [roto](file:///x) fin\n";
+        let spans = link_line("color", source, &theme);
+        assert_eq!(style_of(&spans, "si").fg, Some(theme.link));
+        assert_eq!(style_of(&spans, "web").fg, Some(theme.link));
+        // El roto no se distingue del texto que lo rodea.
+        assert!(
+            spans
+                .iter()
+                .all(|(text, style)| { !text.contains("roto") || style.fg != Some(theme.link) })
+        );
+    }
+
+    #[test]
+    fn un_link_a_una_nota_que_no_existe_va_atenuado() {
+        let theme = test_theme();
+        let spans = link_line("nueva", "cursor\nir a [[nota nueva]] ya\n", &theme);
+        let style = style_of(&spans, "nota nueva");
+        assert_eq!(style.fg, Some(theme.link));
+        assert!(style.add_modifier.contains(Modifier::DIM));
+        // El valido no va atenuado.
+        let spans = link_line("nueva2", "cursor\nir a [[existe]] ya\n", &theme);
+        assert!(
+            !style_of(&spans, "existe")
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn el_color_de_link_conserva_negrita_y_heading() {
+        let theme = test_theme();
+        let spans = link_line("peso", "cursor\n**[si](existe.md)**\n", &theme);
+        let style = style_of(&spans, "si");
+        assert_eq!(style.fg, Some(theme.link));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn en_un_theme_monocromo_el_link_se_subraya() {
+        // En papel la tinta del link es la del texto: sin subrayado no se veria.
+        let paper = Theme::paper();
+        let spans = link_line("papel", "cursor\nver [si](existe.md) fin\n", &paper);
+        assert!(
+            style_of(&spans, "si")
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        // Con color no hace falta.
+        let spans = link_line("papel2", "cursor\nver [si](existe.md) fin\n", &test_theme());
+        assert!(
+            !style_of(&spans, "si")
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
     }
 
     #[test]

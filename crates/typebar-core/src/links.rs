@@ -23,10 +23,10 @@
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use tree_sitter_md::MarkdownParser;
+use tree_sitter_md::{MarkdownParser, MarkdownTree};
 
 /// A donde apunta un link, ya clasificado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LinkTarget {
     /// Una URL con esquema (`https://...`, `mailto:...`, `file:...`): el texto
     /// tal cual esta en el documento. Si el esquema se abre o no lo decide la UI
@@ -150,6 +150,145 @@ pub fn link_at(text: &str, byte_offset: usize) -> Option<LinkTarget> {
     None
 }
 
+/// Un link del documento con su ubicacion, para que la UI lo pinte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpan {
+    /// Rango (en bytes) de la parte VISIBLE del link, la que tiene sentido
+    /// colorear: el texto de `[texto](destino)` o `[texto][ref]`, el autolink
+    /// entero, o lo que va entre los corchetes de un `[[wikilink]]`.
+    pub text: Range<usize>,
+    /// A donde apunta.
+    pub target: LinkTarget,
+}
+
+/// Todos los links del documento, sobre un arbol YA parseado (la UI ya lo tiene
+/// para el render: no se parsea de nuevo). Mismas familias que `link_at`, salvo
+/// las imagenes (no se leen como links) y las definiciones de referencia. Una
+/// referencia sin definicion no es un link. Los wikilinks dentro de codigo
+/// (bloque o inline) no cuentan. Devuelve los spans ordenados por posicion.
+pub fn links_in_tree(tree: &MarkdownTree, text: &str) -> Vec<LinkSpan> {
+    let mut collector = LinkCollector::default();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        collector.visit(&cursor.node(), text);
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    collector.finish(text)
+}
+
+/// Junta los links de un documento nodo por nodo. Existe para quien YA recorre
+/// el arbol por otro motivo (el render de la TUI, para los estilos): le pasa
+/// cada nodo a `visit` y se ahorra una segunda pasada entera, que es lo caro.
+/// `links_in_tree` es esto mismo con su propio recorrido.
+#[derive(Default)]
+pub struct LinkCollector {
+    code: Vec<Range<usize>>,
+    raw: Vec<(Range<usize>, RawLink)>,
+    definitions: Vec<(String, String)>,
+}
+
+impl LinkCollector {
+    /// Mira un nodo del arbol (block o inline). Hay que pasarle TODOS, en
+    /// cualquier orden.
+    pub fn visit(&mut self, node: &tree_sitter::Node, text: &str) {
+        let range = node.byte_range();
+        match node.kind() {
+            "code_span" | "fenced_code_block" | "indented_code_block" => self.code.push(range),
+            "link_reference_definition" => {
+                let label = child_text(node, "link_label", text).map(reference_label);
+                let dest = child_text(node, "link_destination", text);
+                if let (Some(label), Some(dest)) = (label, dest) {
+                    self.definitions.push((label, dest.to_string()));
+                }
+            }
+            "inline_link" => {
+                let dest = child_text(node, "link_destination", text);
+                if let (Some(shown), Some(dest)) = (child_range(node, "link_text"), dest) {
+                    self.raw
+                        .push((shown, RawLink::Destination(dest.to_string())));
+                }
+            }
+            "uri_autolink" | "email_autolink" => {
+                let inner = text[range.clone()]
+                    .trim_start_matches('<')
+                    .trim_end_matches('>');
+                let url = if node.kind() == "email_autolink" {
+                    format!("mailto:{inner}")
+                } else {
+                    inner.to_string()
+                };
+                self.raw.push((range, RawLink::Destination(url)));
+            }
+            "full_reference_link" => {
+                let label = child_text(node, "link_label", text);
+                if let (Some(shown), Some(label)) = (child_range(node, "link_text"), label) {
+                    self.raw
+                        .push((shown, RawLink::Reference(reference_label(label))));
+                }
+            }
+            "collapsed_reference_link" | "shortcut_link" => {
+                if let Some(shown) = child_range(node, "link_text") {
+                    let label = reference_label(&text[shown.clone()]);
+                    self.raw.push((shown, RawLink::Reference(label)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Los links juntados, ordenados por posicion (ver `links_in_tree`).
+    pub fn finish(self, text: &str) -> Vec<LinkSpan> {
+        let mut spans: Vec<LinkSpan> = self
+            .raw
+            .into_iter()
+            .filter_map(|(shown, link)| {
+                let target = match link {
+                    RawLink::Destination(dest) => classify(&dest),
+                    RawLink::Reference(label) => {
+                        classify(&self.definitions.iter().find(|(l, _)| *l == label)?.1)
+                    }
+                };
+                Some(LinkSpan {
+                    text: shown,
+                    target,
+                })
+            })
+            .collect();
+
+        // Wikilinks: linea por linea, fuera de codigo. Solo si el documento tiene
+        // algun `[[` (el caso comun es que no, y ahi no se recorre nada).
+        if text.contains("[[") {
+            let mut line_start = 0;
+            for line in text.split('\n') {
+                for (range, inner) in wikilinks_in_line(line) {
+                    let start = line_start + range.start;
+                    let in_code = self.code.iter().any(|c| c.start <= start && start < c.end);
+                    if let (false, Some(name)) = (in_code, wikilink_name(inner)) {
+                        spans.push(LinkSpan {
+                            // Lo de adentro de los corchetes (`[[` y `]]` afuera).
+                            text: start + 2..line_start + range.end - 2,
+                            target: LinkTarget::Wiki(name),
+                        });
+                    }
+                }
+                line_start += line.len() + 1;
+            }
+        }
+        spans.sort_by_key(|s| s.text.start);
+        spans
+    }
+}
+
 /// Un link markdown todavia sin clasificar: su destino literal, o la etiqueta
 /// de la referencia que hay que buscar entre las definiciones.
 enum RawLink {
@@ -163,6 +302,14 @@ fn child_text<'a>(node: &tree_sitter::Node, kind: &str, text: &'a str) -> Option
     node.children(&mut walk)
         .find(|c| c.kind() == kind)
         .map(|c| &text[c.byte_range()])
+}
+
+/// Rango en bytes del primer hijo directo de `node` con el `kind` dado.
+fn child_range(node: &tree_sitter::Node, kind: &str) -> Option<Range<usize>> {
+    let mut walk = node.walk();
+    node.children(&mut walk)
+        .find(|c| c.kind() == kind)
+        .map(|c| c.byte_range())
 }
 
 /// Normaliza una etiqueta de referencia para compararla: sin los corchetes (el
@@ -189,6 +336,18 @@ fn wikilink_at(text: &str, byte_offset: usize) -> Option<String> {
     let line = &text[line_start..line_end];
     let pos = offset - line_start;
 
+    let found = wikilinks_in_line(line);
+    let hit = found
+        .iter()
+        .find(|(r, _)| r.start <= pos && pos < r.end)
+        .or_else(|| found.iter().find(|(r, _)| pos == r.end))?;
+
+    wikilink_name(hit.1)
+}
+
+/// Los `[[...]]` de una linea: el rango de cada uno (corchetes incluidos,
+/// relativo a la linea) y lo que lleva adentro. Un wikilink no cruza lineas.
+fn wikilinks_in_line(line: &str) -> Vec<(Range<usize>, &str)> {
     let mut found: Vec<(Range<usize>, &str)> = Vec::new();
     let mut from = 0;
     while let Some(open) = line[from..].find("[[").map(|i| from + i) {
@@ -206,13 +365,13 @@ fn wikilink_at(text: &str, byte_offset: usize) -> Option<String> {
         found.push((open..close + 2, inner));
         from = close + 2;
     }
-    let hit = found
-        .iter()
-        .find(|(r, _)| r.start <= pos && pos < r.end)
-        .or_else(|| found.iter().find(|(r, _)| pos == r.end))?;
+    found
+}
 
-    // `nota|alias` -> `nota`; `nota#seccion` -> `nota`.
-    let name = hit.1.split('|').next().unwrap_or_default();
+/// Nombre de nota de lo que va dentro de un wikilink: `nota|alias` -> `nota`,
+/// `nota#seccion` -> `nota`. `None` si queda vacio (ej `[[#seccion]]`, `[[|x]]`).
+fn wikilink_name(inner: &str) -> Option<String> {
+    let name = inner.split('|').next().unwrap_or_default();
     let name = name.split('#').next().unwrap_or_default().trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -380,6 +539,51 @@ pub fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `links_in_tree` sobre `text`, como pares (texto visible, destino).
+    fn links_of(text: &str) -> Vec<(&str, LinkTarget)> {
+        let tree = MarkdownParser::default()
+            .parse(text.as_bytes(), None)
+            .unwrap();
+        links_in_tree(&tree, text)
+            .into_iter()
+            .map(|span| (&text[span.text], span.target))
+            .collect()
+    }
+
+    #[test]
+    fn links_in_tree_lista_cada_familia_con_su_texto_visible() {
+        let text = "un [texto](a.md \"titulo\"), <https://x.com>, [[nota|alias]] y [ref][r]\n\n[r]: b.md\n";
+        assert_eq!(
+            links_of(text),
+            vec![
+                ("texto", LinkTarget::Path("a.md".into())),
+                ("<https://x.com>", LinkTarget::Url("https://x.com".into())),
+                ("nota|alias", LinkTarget::Wiki("nota".into())),
+                ("ref", LinkTarget::Path("b.md".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_in_tree_ignora_codigo_imagenes_y_referencias_sin_definir() {
+        let text =
+            "`[[en codigo]]` ![alt](foto.png) [sin definir] [[si]]\n\n```\n[[tampoco]]\n```\n";
+        assert_eq!(links_of(text), vec![("si", LinkTarget::Wiki("si".into()))]);
+    }
+
+    #[test]
+    fn links_in_tree_ubica_wikilinks_en_cualquier_linea_y_con_multibyte() {
+        let text = "ñandú [[uno]]\n\notra línea con [[dos]] y [[tres#sec]]\n";
+        assert_eq!(
+            links_of(text),
+            vec![
+                ("uno", LinkTarget::Wiki("uno".into())),
+                ("dos", LinkTarget::Wiki("dos".into())),
+                ("tres#sec", LinkTarget::Wiki("tres".into())),
+            ]
+        );
+    }
 
     /// `link_at` con el cursor sobre la primera aparicion de `needle`.
     fn at(text: &str, needle: &str) -> Option<LinkTarget> {

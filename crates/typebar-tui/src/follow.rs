@@ -76,10 +76,24 @@ pub fn plan(
     cwd: Option<&Path>,
     candidates: impl FnOnce() -> Vec<PathBuf>,
 ) -> FollowPlan {
-    let doc_dir = doc_path.parent().unwrap_or(Path::new(""));
     match links::link_at(text, cursor_byte) {
         None => FollowPlan::NoLink,
-        Some(LinkTarget::Url(url)) => {
+        Some(target) => plan_target(target, doc_path, cwd, candidates),
+    }
+}
+
+/// Como `plan`, pero para un destino ya detectado. Lo comparte el coloreo de
+/// links (`crate::linkstyle`): un link se pinta como valido exactamente cuando
+/// seguirlo abriria algo, asi que las dos cosas salen de la misma decision.
+pub fn plan_target(
+    target: LinkTarget,
+    doc_path: &Path,
+    cwd: Option<&Path>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+) -> FollowPlan {
+    let doc_dir = doc_path.parent().unwrap_or(Path::new(""));
+    match target {
+        LinkTarget::Url(url) => {
             let openable = links::url_scheme(&url)
                 .is_some_and(|scheme| OPENABLE_SCHEMES.contains(&scheme.as_str()));
             if openable {
@@ -88,8 +102,8 @@ pub fn plan(
                 FollowPlan::Refused(url)
             }
         }
-        Some(LinkTarget::Path(path)) if path.is_empty() => FollowPlan::Section,
-        Some(LinkTarget::Path(path)) => {
+        LinkTarget::Path(path) if path.is_empty() => FollowPlan::Section,
+        LinkTarget::Path(path) => {
             let target = links::normalize(&doc_dir.join(path));
             if target.is_dir() {
                 // Un directorio no es un buffer, y tampoco va al abridor: un
@@ -107,7 +121,7 @@ pub fn plan(
                 FollowPlan::Missing(target)
             }
         }
-        Some(LinkTarget::Wiki(name)) => {
+        LinkTarget::Wiki(name) => {
             // El directorio del documento, relativo al cwd como los candidatos.
             let doc_dir_rel = cwd
                 .and_then(|cwd| doc_dir.strip_prefix(cwd).ok())
