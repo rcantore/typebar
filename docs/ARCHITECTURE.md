@@ -451,6 +451,7 @@ typebar/
       - search.rs
       - fuzzy.rs
       - files.rs
+      - links.rs
       - markdown.rs
       - export.rs
       - i18n.rs
@@ -461,7 +462,10 @@ typebar/
       - render.rs
       - config.rs
       - overlay.rs
+      - commands.rs       # catalogo de comandos (fuente unica de paleta y menu)
+      - follow.rs         # seguir el link bajo el cursor (decision, sin efectos)
       - palette.rs
+      - menu.rs           # barra de menu navegable (F10)
       - switcher.rs
       - tabs.rs
       - keybinding/       # parser, presets (standard, vim, wordstar), overrides

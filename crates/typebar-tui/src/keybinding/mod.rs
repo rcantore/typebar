@@ -152,6 +152,18 @@ pub enum Action {
     /// el nuevo preset en la status bar/toolbar y lo persiste en el config. Es
     /// estado de la vista del loop, no del documento; lo maneja `run`.
     CycleKeymapPreset,
+    /// Abrir la barra de menu navegable (`F10`, uniforme en los tres presets):
+    /// las secciones del catalogo de comandos como menus desplegables, cada
+    /// entrada con su atajo real al lado. Como la paleta, opera a nivel del loop
+    /// (`run`): al aceptar, despacha el `Action` elegido por el mismo camino que
+    /// el keymap. Con `[ui] menubar = "off"` no hace nada.
+    OpenMenu,
+    /// Seguir el link bajo el cursor (`Ctrl-L`, uniforme en los tres presets):
+    /// un archivo de texto se abre como buffer, una URL `http`/`https`/`mailto`
+    /// o un archivo no editable van al abridor del sistema, y un `[[wikilink]]`
+    /// se resuelve contra los archivos del proyecto (o crea la nota). Nivel
+    /// workspace; lo maneja `run`.
+    FollowLink,
 }
 
 /// Resultado de resolver una secuencia de teclas contra un keymap.
@@ -236,7 +248,8 @@ fn has_ctrl(key: KeyEvent) -> bool {
 
 /// Comandos de workspace uniformes en los tres presets, todos bajo CONTROL:
 /// `^G` abre el switcher de archivos ("Go to file"), `^A` la paleta de comandos
-/// ("Actions"), `^N` crea un buffer nuevo, `^W` cierra el activo, y
+/// ("Actions"), `^N` crea un buffer nuevo, `^W` cierra el activo, `^L` sigue el
+/// link bajo el cursor ("Link"), y
 /// `Ctrl-PageDown`/`Ctrl-PageUp` ciclan al buffer siguiente/anterior (estilo tabs
 /// de browser). Devuelve el `Action` correspondiente, o `None` si `key` no trae
 /// CONTROL o no es uno de estos atajos. Cada preset lo consulta PRIMERO en su rama
@@ -250,11 +263,21 @@ fn workspace_ctrl_command(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('g') => Some(Action::OpenSwitcher),
         KeyCode::Char('a') => Some(Action::OpenPalette),
         KeyCode::Char('n') => Some(Action::NewBuffer),
+        KeyCode::Char('l') => Some(Action::FollowLink),
         KeyCode::Char('w') => Some(Action::CloseBuffer),
         KeyCode::PageDown => Some(Action::NextBuffer),
         KeyCode::PageUp => Some(Action::PrevBuffer),
         _ => None,
     }
+}
+
+/// Tecla de la barra de menu, uniforme en los tres presets y en todos los modos:
+/// `F10` (herencia Turbo Pascal / Norton Commander, el mismo linaje que cita la
+/// toolbar). Ningun preset usa teclas de funcion, asi que esta libre en los
+/// tres; a diferencia de Alt, llega igual en cualquier terminal. Cada preset la
+/// consulta PRIMERO en su resolucion de una tecla.
+fn menu_key_command(key: KeyEvent) -> Option<Action> {
+    (key.code == KeyCode::F(10)).then_some(Action::OpenMenu)
 }
 
 /// Etiqueta legible de UN `KeyEvent`, con la misma notacion que la toolbar
@@ -287,7 +310,7 @@ pub(crate) fn key_seq_label(keys: &[KeyEvent]) -> String {
 /// Teclas candidatas que el prober prueba contra `resolve` para descubrir a que
 /// accion mapea cada una. Cubre lo que los presets bindean: el ascii imprimible
 /// PLANO primero, luego Ctrl+letra, y las teclas especiales (flechas, Home/End,
-/// PgUp/Dn, Enter, Esc, Tab, Bksp, Del) planas y con Ctrl. No pretende ser
+/// PgUp/Dn, Enter, Esc, Tab, Bksp, Del) planas y con Ctrl, y F1-F12. No pretende ser
 /// exhaustivo de TODO KeyEvent posible, solo del espacio que los presets usan;
 /// alcanza para poblar los atajos de la paleta.
 ///
@@ -327,6 +350,11 @@ fn candidate_keys() -> Vec<KeyEvent> {
     for code in specials {
         v.push(KeyEvent::new(code, KeyModifiers::NONE));
         v.push(KeyEvent::new(code, KeyModifiers::CONTROL));
+    }
+    // Teclas de funcion (planas): la barra de menu vive en F10, y un override
+    // del usuario puede bindear cualquier otra.
+    for n in 1..=12 {
+        v.push(KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE));
     }
     v
 }
@@ -539,6 +567,47 @@ mod tests {
             resolve_view_second(test_support::key(KeyCode::Char('K'))),
             Resolve::Action(Action::CycleKeymapPreset)
         );
+    }
+
+    #[test]
+    fn f10_abre_el_menu_en_los_tres_presets_y_en_todos_los_modos() {
+        let f10 = test_support::key(KeyCode::F(10));
+        for name in PRESETS {
+            let km = keymap_from_name(name);
+            for mode in [Mode::Normal, Mode::Insert, Mode::Visual] {
+                assert_eq!(
+                    km.resolve(mode, &[f10]),
+                    Resolve::Action(Action::OpenMenu),
+                    "preset {name}, modo {mode:?}"
+                );
+            }
+            // Y el prober lo descubre con su etiqueta legible.
+            let map = shortcut_map(km.as_ref());
+            let label = map.iter().find(|(a, _)| *a == Action::OpenMenu);
+            assert_eq!(label.map(|(_, l)| l.as_str()), Some("F10"), "preset {name}");
+        }
+    }
+
+    #[test]
+    fn ctrl_l_sigue_el_link_en_los_tres_presets() {
+        // Uniforme via `workspace_ctrl_command`. En Vim Visual no aplica ningun
+        // comando de workspace (ahi Ctrl solo guarda o da formato), igual que
+        // `^N`/`^W`.
+        let ctrl_l = test_support::ctrl(KeyCode::Char('l'));
+        for name in PRESETS {
+            let km = keymap_from_name(name);
+            for mode in [Mode::Normal, Mode::Insert] {
+                assert_eq!(
+                    km.resolve(mode, &[ctrl_l]),
+                    Resolve::Action(Action::FollowLink),
+                    "preset {name}, modo {mode:?}"
+                );
+            }
+            // Y la paleta/menu lo muestran con su atajo.
+            let map = shortcut_map(km.as_ref());
+            let label = map.iter().find(|(a, _)| *a == Action::FollowLink);
+            assert_eq!(label.map(|(_, l)| l.as_str()), Some("^L"), "preset {name}");
+        }
     }
 
     #[test]

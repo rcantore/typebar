@@ -16,6 +16,95 @@ How to maintain this file:
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+### Added
+
+- A menu bar, opened with `F10` in every preset and mode. It is built from the
+  same command catalog as the palette, so both always list the same commands
+  with their live shortcuts. Navigate with the arrows (or `hjkl`), `Enter` runs
+  the command, `Esc` closes it; with `[ui] mouse = true` it is also clickable.
+  `[ui] menubar` picks how it shows: `"on-demand"` (default), `"always"` or
+  `"off"`. An `F10 Menu` button sits in the corner of the status bar. `F1` to
+  `F12` can now be used in custom keybindings, and the action is bindable as
+  `open-menu`.
+- Autosave, opt-in: `[autosave] enabled = true` saves after a few idle seconds
+  (`delay`, default 5) and on quit, and the status bar shows when the file was
+  last saved. Only buffers that already exist on disk are autosaved; a new file
+  is never created behind your back.
+- Follow the link under the cursor with `Ctrl-L` (every preset, the palette and
+  the menu; bindable as `follow-link`). Markdown links, autolinks, reference
+  links and images are followed; a link to a text file opens it as a buffer,
+  resolved relative to the current document. `[[wikilinks]]` (also
+  `[[note|alias]]` and `[[note#section]]`) resolve by file name across the
+  project, and following one that does not exist yet starts that note next to
+  the current file.
+- Links that work are drawn in the theme's link color: a link is colored exactly
+  when following it would open something that exists. A link to a note that
+  does not exist yet is dimmed, and a broken one is left as plain text. Every
+  theme gained a link color; the monochrome paper theme underlines instead.
+
+### Changed
+
+- The parse tree is cached between frames. A frame that does not change the
+  text (moving the cursor, scrolling, opening a menu) no longer reparses the
+  document: measured on an M4, 5.1 ms to 1.4 ms with an 11 KB document and
+  9.6 ms to 2.9 ms with 23 KB. A frame that edits the text costs the same as
+  before.
+
+### Security
+
+- Following a link never runs anything. Only `http`, `https` and `mailto` URLs
+  and existing images or PDFs are handed to the system opener. Any other URL
+  scheme, directories (an `.app` bundle is one) and every other file type
+  (scripts, `.command` files) are refused with a notice, so a Markdown file
+  from someone else cannot launch a program through a link.
+
+## [0.4.2] - 2026-11-12
+
+### Added
+
+- Quitting now asks before discarding unsaved work. `Quit` used to leave the
+  loop without looking at anything, so edits were lost without even a warning.
+  The confirmation prompt offers `[s]` save and quit, `[d]` discard and quit,
+  `[c]`/Esc cancel, and it checks the *whole* workspace, not just the active
+  buffer: you could previously quit from a clean buffer while another one still
+  had changes. `SaveAndQuit` (^K D) had the same gap and now asks too. If a save
+  fails, typebar does not quit: the error is shown and the editor is left
+  intact.
+
+### Changed
+
+- The cursor now moves by the visual rows of a soft-wrapped line. Soft wrap was
+  purely visual, so the cursor still reasoned in logical lines: in a long
+  paragraph, moving down skipped the entire paragraph and reaching its middle
+  meant walking character by character. Up/down (and Shift+arrows) now walk the
+  visual rows of the current line and only move to the neighbouring line once
+  they run out, entering through its last/first row; page up/down paginate
+  visual rows. The desired column is kept relative to the start of the row, so
+  moving down a paragraph preserves the horizontal position. The greedy wrap
+  computation moved to the core so the cursor and the renderer can never
+  disagree about where a line breaks.
+- The renderer parses the document once per frame instead of three times.
+  Measured on an M4: a typing frame went from 4.782 ms to 1.814 ms (2.64x) with
+  a 6.3 KB document, and from 21.968 ms to 8.591 ms (2.56x) with 31 KB.
+
+### Fixed
+
+- Pasting is fast again, and no longer mangles what you paste. Bracketed paste
+  was not enabled, so a paste arrived as individual keystrokes: one frame per
+  character (a 6 KB paste took about 18 seconds), list markers were duplicated
+  because each newline continued the list, and in the vim preset's Normal mode
+  every pasted character ran as a command. A paste is now a single edit and a
+  single frame (6 KB in 6.7 ms, measured), inserted literally, with `\r\n` and
+  `\r` normalized to `\n`, and it counts as one undo step. Pastes are ignored
+  while a confirmation prompt, the palette, the theme picker or the file
+  switcher is open.
+- Setext headings are styled in the render. A title underlined with `===` now
+  gets the H1 style and one underlined with `---` the H2 style, with the
+  underline itself drawn in the marker style (kept visible at WYSIWYG level 2).
+  ATX headings and thematic breaks are unaffected.
+
 ## [0.4.1] - 2026-07-21
 
 ### Added
@@ -187,7 +276,10 @@ How to maintain this file:
 - System clipboard integration.
 - Bilingual README (English / Español).
 
-[Unreleased]: https://github.com/rcantore/typebar/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/rcantore/typebar/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/rcantore/typebar/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/rcantore/typebar/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/rcantore/typebar/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/rcantore/typebar/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/rcantore/typebar/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rcantore/typebar/compare/v0.3.0...v0.3.1

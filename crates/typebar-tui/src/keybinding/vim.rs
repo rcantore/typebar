@@ -4,8 +4,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use super::{
-    Action, Hint, Keymap, Resolve, format_hints, has_ctrl, is_format_prefix, resolve_format_second,
-    resolve_view_second, view_hints, workspace_ctrl_command,
+    Action, Hint, Keymap, Resolve, format_hints, has_ctrl, is_format_prefix, menu_key_command,
+    resolve_format_second, resolve_view_second, view_hints, workspace_ctrl_command,
 };
 use typebar_core::document::Mode;
 
@@ -149,6 +149,8 @@ impl Keymap for VimKeymap {
             [prefix, second] if mode == Mode::Normal && is_vim_view_prefix(*prefix) => {
                 resolve_view_second(*second)
             }
+            // F10: barra de menu, en cualquier modo (uniforme en los tres presets).
+            [single] if menu_key_command(*single).is_some() => Resolve::Action(Action::OpenMenu),
             [single] => match mode {
                 Mode::Normal => self.resolve_normal(*single),
                 Mode::Insert => self.resolve_insert(*single),

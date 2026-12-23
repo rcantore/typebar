@@ -66,6 +66,11 @@ pub struct Document {
     /// buffer "untitled"/scratch o un path que todavia no se escribio. Junto con
     /// `dirty` define `unsaved()`: la marca `[+]` de la status bar y el switcher.
     persisted: bool,
+    /// Momento del ultimo guardado EXITOSO en esta sesion (manual o autosave), o
+    /// `None` si todavia no se guardo. Lo lee la status bar para mostrar "guardado
+    /// hace N min" cuando el autosave esta activo. No entra en los snapshots de
+    /// undo: es un dato del archivo en disco, no del texto.
+    last_saved: Option<std::time::Instant>,
     /// Ancla de la seleccion: char-index ABSOLUTO donde empezo a seleccionarse.
     /// `None` = sin seleccion. El rango va del min al max entre ancla y cursor
     /// (ver `select`).
@@ -134,6 +139,7 @@ impl Document {
             path,
             dirty: false,
             persisted,
+            last_saved: None,
             selection_anchor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -261,7 +267,22 @@ impl Document {
         std::fs::write(&self.path, self.buffer.to_string())?;
         self.dirty = false;
         self.persisted = true;
+        self.last_saved = Some(std::time::Instant::now());
         Ok(())
+    }
+
+    /// `true` si el documento corresponde a un archivo que ya existe en disco
+    /// (abierto de uno existente o guardado al menos una vez). El autosave solo
+    /// toca estos: nunca crea por su cuenta un archivo que el usuario no pidio
+    /// (un untitled, o un path nuevo todavia sin guardar).
+    pub fn persisted(&self) -> bool {
+        self.persisted
+    }
+
+    /// Momento del ultimo guardado exitoso en esta sesion (`None` = todavia no
+    /// se guardo). Ver el campo `last_saved`.
+    pub fn last_saved(&self) -> Option<std::time::Instant> {
+        self.last_saved
     }
 
     /// `true` si el buffer no esta "a salvo en disco": tiene cambios sin guardar
@@ -296,6 +317,7 @@ pub mod test_support {
             // Por default los docs de test se tratan como "ya en disco" (limpios):
             // asi `unsaved()` es false salvo que el test edite (dirty) a proposito.
             persisted: true,
+            last_saved: None,
             selection_anchor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -341,6 +363,21 @@ mod tests {
         limpio.insert_char('!');
         assert!(limpio.dirty);
         assert!(limpio.unsaved(), "con cambios sin guardar -> unsaved");
+    }
+
+    #[test]
+    fn save_registra_el_momento_y_deja_el_doc_persistido() {
+        let dir = std::env::temp_dir().join(format!("typebar-doc-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Document::empty(dir.join("nuevo.md"));
+        assert!(!d.persisted());
+        assert!(d.last_saved().is_none(), "sin guardar no hay momento");
+
+        d.save().unwrap();
+        assert!(d.persisted(), "tras guardar ya existe en disco");
+        assert!(d.last_saved().is_some(), "guardar registra el momento");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- Grafemas anchos / multi-char --------------------------------------

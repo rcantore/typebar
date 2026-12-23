@@ -4,21 +4,18 @@
 //! (`run`): al aceptar, NO toca el documento directamente sino que devuelve el
 //! `Action` elegido, que `run` despacha por el mismo camino que el keymap.
 //!
-//! El catalogo de comandos (`CATALOG`) es la lista curada de `Action` "de
-//! comando", AGRUPADA en secciones (archivo, edicion, formato, vista, navegacion,
-//! modo): los utiles desde una paleta (guardar, buscar, formato, navegacion,
-//! etc.). Quedan EXCLUIDOS los de tipeo/cursor (InsertChar, Backspace,
-//! Cursor*/Select*, ...) que no tienen sentido invocar por nombre, y el propio
-//! `OpenPalette` (para no recursar). Con query vacia la paleta muestra las
-//! secciones con headers; al filtrar cae a una lista plana rankeada. El nombre
-//! visible sale de las keys i18n; el atajo se descubre PROBANDO el keymap
-//! (`shortcut_map`), asi refleja el binding real de cada comando (preset +
-//! remapeos), incluidos los que no viven en la toolbar.
+//! El catalogo de comandos vive en `crate::commands` (lo comparte con la barra
+//! de menu): la lista curada de `Action` "de comando", AGRUPADA en secciones.
+//! Con query vacia la paleta muestra las secciones con headers; al filtrar cae a
+//! una lista plana rankeada. El nombre visible sale de las keys i18n; el atajo se
+//! descubre PROBANDO el keymap (`shortcut_map`), asi refleja el binding real de
+//! cada comando (preset + remapeos), incluidos los que no viven en la toolbar.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::commands::{self, Command};
 use crate::keybinding::{Action, Keymap};
 use crate::switcher::{
     dim_area, picker_block, picker_content, picker_popup, picker_prompt, scroll_window,
@@ -36,84 +33,6 @@ pub enum PaletteOutcome {
     /// Ejecutar este `Action` y cerrar (Enter sobre un resultado). `run` lo
     /// despacha por el mismo camino que un action resuelto por el keymap.
     Accept(Action),
-}
-
-/// Catalogo de comandos de la paleta, AGRUPADO en secciones. Cada seccion es
-/// `(key i18n del header, comandos en orden)`. El orden define la vista por
-/// defecto (query vacia, agrupada) y el desempate del ranking. NO incluye
-/// `OpenPalette` (evita recursar) ni los de tipeo/cursor (no tienen sentido
-/// invocarse por nombre).
-const CATALOG: &[(Key, &[(Action, Key)])] = &[
-    (
-        Key::SectionFile,
-        &[
-            (Action::Save, Key::HintSave),
-            (Action::SaveAndQuit, Key::HintSaveQuit),
-            (Action::Quit, Key::HintQuit),
-            (Action::NewBuffer, Key::HintNew),
-            (Action::OpenSwitcher, Key::HintSwitcher),
-            (Action::CloseBuffer, Key::HintCloseBuffer),
-            (Action::ExportHtml, Key::HintExportHtml),
-            (Action::ExportPdf, Key::HintExportPdf),
-        ],
-    ),
-    (
-        Key::SectionEdit,
-        &[
-            (Action::Search, Key::HintSearch),
-            (Action::Replace, Key::HintReplace),
-            (Action::Undo, Key::HintUndo),
-            (Action::Redo, Key::HintRedo),
-            (Action::Yank, Key::HintYank),
-            (Action::Paste, Key::HintPaste),
-        ],
-    ),
-    (
-        Key::SectionFormat,
-        &[
-            (Action::ToggleBold, Key::HintBold),
-            (Action::ToggleItalic, Key::HintItalic),
-            (Action::ToggleCode, Key::HintCode),
-        ],
-    ),
-    (
-        Key::SectionView,
-        &[
-            (Action::OpenThemePicker, Key::HintTheme),
-            (Action::ToggleZen, Key::HintZen),
-            (Action::ToggleWhitepaper, Key::HintWhitepaper),
-            (Action::CycleKeymapPreset, Key::HintCycleKeymap),
-        ],
-    ),
-    (
-        Key::SectionNav,
-        &[
-            (Action::LineStart, Key::HintLineStart),
-            (Action::LineEnd, Key::HintLineEnd),
-            (Action::DocStart, Key::HintDocStart),
-            (Action::DocEnd, Key::HintDocEnd),
-            (Action::PageUp, Key::HintPageUp),
-            (Action::PageDown, Key::HintPageDown),
-        ],
-    ),
-    (
-        Key::SectionMode,
-        &[
-            (Action::EnterInsert, Key::HintInsert),
-            (Action::EnterNormal, Key::HintNormal),
-            (Action::EnterVisual, Key::HintVisual),
-        ],
-    ),
-];
-
-/// Una entrada de la paleta ya resuelta: el `Action` a ejecutar, su nombre
-/// visible (label i18n) y el atajo actual segun el keymap (vacio si no tiene).
-struct Command {
-    action: Action,
-    name: String,
-    /// Atajo actual del comando (ej `^S`, `^K X`), o vacio si el preset no lo
-    /// bindea. Se muestra alineado a la derecha en el render.
-    shortcut: String,
 }
 
 /// Una fila del display de la paleta. Con query vacia se intercalan `Header` y
@@ -135,7 +54,7 @@ pub struct Palette {
     /// Comandos disponibles (catalogo resuelto contra el keymap activo, aplanado
     /// en orden de `CATALOG`).
     commands: Vec<Command>,
-    /// Secciones paralelas a `CATALOG`: `(header en mayuscula, start, len)`, donde
+    /// Secciones paralelas a `commands::CATALOG`: `(header en mayuscula, start, len)`, donde
     /// `commands[start..start+len]` son los comandos de esa seccion.
     sections: Vec<(String, usize, usize)>,
     /// Texto tipeado.
@@ -154,23 +73,15 @@ impl Palette {
     /// y activo (preset + remapeos) de TODO comando, incluidos los que no viven en
     /// la barra (ir a archivo, undo, formato...). La query arranca vacia.
     pub fn new(keymap: &dyn Keymap) -> Self {
-        let shortcuts = crate::keybinding::shortcut_map(keymap);
         let mut commands: Vec<Command> = Vec::new();
         let mut sections: Vec<(String, usize, usize)> = Vec::new();
-        for (skey, cmds) in CATALOG {
-            let start = commands.len();
-            for &(action, key) in *cmds {
-                commands.push(Command {
-                    action,
-                    name: i18n::t(key).to_string(),
-                    shortcut: shortcuts
-                        .iter()
-                        .find(|(a, _)| *a == action)
-                        .map(|(_, keys)| keys.clone())
-                        .unwrap_or_default(),
-                });
-            }
-            sections.push((i18n::t(*skey).to_uppercase(), start, cmds.len()));
+        for section in commands::sections(keymap) {
+            sections.push((
+                section.title.to_uppercase(),
+                commands.len(),
+                section.commands.len(),
+            ));
+            commands.extend(section.commands);
         }
         let mut p = Palette {
             commands,
@@ -410,6 +321,7 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::CATALOG;
     use crate::keybinding::StandardKeymap;
 
     fn key(code: KeyCode) -> KeyEvent {
