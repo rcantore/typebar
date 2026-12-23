@@ -16,6 +16,50 @@ How to maintain this file:
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+### Added
+
+- A menu bar, opened with `F10` in every preset and mode. It is built from the
+  same command catalog as the palette, so both always list the same commands
+  with their live shortcuts. Navigate with the arrows (or `hjkl`), `Enter` runs
+  the command, `Esc` closes it; with `[ui] mouse = true` it is also clickable.
+  `[ui] menubar` picks how it shows: `"on-demand"` (default), `"always"` or
+  `"off"`. An `F10 Menu` button sits in the corner of the status bar. `F1` to
+  `F12` can now be used in custom keybindings, and the action is bindable as
+  `open-menu`.
+- Autosave, opt-in: `[autosave] enabled = true` saves after a few idle seconds
+  (`delay`, default 5) and on quit, and the status bar shows when the file was
+  last saved. Only buffers that already exist on disk are autosaved; a new file
+  is never created behind your back.
+- Follow the link under the cursor with `Ctrl-L` (every preset, the palette and
+  the menu; bindable as `follow-link`). Markdown links, autolinks, reference
+  links and images are followed; a link to a text file opens it as a buffer,
+  resolved relative to the current document. `[[wikilinks]]` (also
+  `[[note|alias]]` and `[[note#section]]`) resolve by file name across the
+  project, and following one that does not exist yet starts that note next to
+  the current file.
+- Links that work are drawn in the theme's link color: a link is colored exactly
+  when following it would open something that exists. A link to a note that
+  does not exist yet is dimmed, and a broken one is left as plain text. Every
+  theme gained a link color; the monochrome paper theme underlines instead.
+
+### Changed
+
+- The parse tree is cached between frames. A frame that does not change the
+  text (moving the cursor, scrolling, opening a menu) no longer reparses the
+  document: measured on an M4, 5.1 ms to 1.4 ms with an 11 KB document and
+  9.6 ms to 2.9 ms with 23 KB. A frame that edits the text costs the same as
+  before.
+
+### Security
+
+- Following a link never runs anything. Only `http`, `https` and `mailto` URLs
+  and existing images or PDFs are handed to the system opener. Any other URL
+  scheme, directories (an `.app` bundle is one) and every other file type
+  (scripts, `.command` files) are refused with a notice, so a Markdown file
+  from someone else cannot launch a program through a link.
+
 ## [0.4.2] - 2026-11-12
 
 ### Added
@@ -232,7 +276,10 @@ How to maintain this file:
 - System clipboard integration.
 - Bilingual README (English / Español).
 
-[Unreleased]: https://github.com/rcantore/typebar/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/rcantore/typebar/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/rcantore/typebar/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/rcantore/typebar/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/rcantore/typebar/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/rcantore/typebar/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/rcantore/typebar/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rcantore/typebar/compare/v0.3.0...v0.3.1
